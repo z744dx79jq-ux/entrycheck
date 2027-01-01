@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "2.4.1"
+VERSION = "2.5.0"
 DEFAULT_PROBE_URL = "http://cp.cloudflare.com/generate_204"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
@@ -899,7 +899,8 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
     initial_done = done
     batches = (len(jobs) + BATCH - 1) // BATCH
     baseline = {"reason": "未启用" if not args.baseline else "无待测入口"}
-    stop = cancel if cancel is not None else threading.Event()
+    # 每次测量只负责收尾自己的线程。外层取消信号可能被多个条目共用，只读不写。
+    stop = threading.Event()
     reasons = Counter(r["reason"] for r in results if r and r["status"] == "fail")
     context = lru_cache(maxsize=8)(make_context)
     resolver = None
@@ -932,7 +933,7 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
               end="", flush=True)
 
     try:
-        if stop.is_set():
+        if cancel is not None and cancel.is_set():
             raise Cancelled
         if jobs or (hits and args.baseline):
             resolver = Resolver(max(1, min(len(jobs), args.workers)), stop)
@@ -947,7 +948,7 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
                               sni=host, network="tcp", alpn=[])
                 baseline = measure(target, resolver, args.timeout, float("inf"), context, stop)
                 print("直连基准", f'{baseline["ms"]:.1f} ms' if "ms" in baseline else baseline["reason"])
-            if stop.is_set():
+            if cancel is not None and cancel.is_set():
                 raise Cancelled
             for _ in range(min(len(jobs), args.workers, BATCH)):
                 thread = threading.Thread(target=worker, daemon=True)
@@ -964,7 +965,7 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
             remaining = len(current)
             last = time.monotonic()
             while remaining:
-                if stop.is_set():
+                if cancel is not None and cancel.is_set():
                     raise Cancelled
                 try:
                     i, value = finished.get(timeout=0.15)
@@ -1211,7 +1212,7 @@ def get_sources(args, saved, entries=None, notify=None, cancel=None):
             error = failure(e.reason, "tcp") + "，请检查直连网络和证书"
         except (OSError, HTTPException, ValueError, OverflowError):
             error = "请检查 HTTPS 地址和内容格式，需 UTF-8、最多 8 MiB"
-        msg = f"订阅 {index} 拉取失败（{error}）。关闭 Loon 后可能无法直连，可改为粘贴节点原文。"
+        msg = f"订阅 {index} 拉取失败（{error}）。如 DIRECT 无法访问，可改为粘贴节点原文。"
         print(msg)
         warnings.append(msg)
         if notify:
@@ -1279,7 +1280,7 @@ def probe_target(value):
 
 # --------------------------- 多后端服务（面板增量模块） ---------------------------
 BACKEND_SUFFIX = "-筛选版"
-BACKEND_PLACEHOLDERS = tuple("https://example.com/" + slot for slot in ("aaa", "bbb", "ccc"))
+BACKEND_PLACEHOLDERS = ("https://example.com",)
 
 
 def backend_config_path(data_dir):
@@ -1305,30 +1306,35 @@ def backend_address(value):
 
 
 def backend_read_config(path, create=False):
-    """后端列表独立保存，首次打开后端卡片时生成空模板。"""
+    """仅首次提供一个可编辑的示例。空列表表示用户已主动删除。"""
     if not path.exists():
         values = list(BACKEND_PLACEHOLDERS)
         if create:
             atomic_write(path, json.dumps({"backends": values}, ensure_ascii=False, indent=2) + "\n")
         return values
-    data = read_dict(path)
-    values = data.get("backends", []) if isinstance(data, dict) else []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        values = data["backends"]
+        if not isinstance(values, (str, list)):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise ValueError("后端列表格式有误，已保留原配置。请检查 substore_panel.json。") from None
     if isinstance(values, str):
         values = values.splitlines()
     result = []
-    for value in values if isinstance(values, list) else []:
+    for value in values:
         try:
             value = backend_address(value)
         except ValueError:
-            continue
+            raise ValueError("后端列表中有无效地址，已保留原配置。请检查 substore_panel.json。") from None
         if value not in result:
             result.append(value)
-    # 三个占位槽位始终保留，真实地址追加在其前后都不会丢失。
-    for placeholder in BACKEND_PLACEHOLDERS:
-        if placeholder not in result:
-            result.append(placeholder)
-        if create:
-            atomic_write(path, json.dumps({"backends": result}, ensure_ascii=False, indent=2) + "\n")
+    # 旧版固定补齐这三个示例路径。升级只移除这三个固定值，保留其他地址及其顺序。
+    legacy = {BACKEND_PLACEHOLDERS[0] + "/" + slot for slot in ("aaa", "bbb", "ccc")}
+    if legacy.issubset(result):
+        result = [value for value in result if value not in legacy] or list(BACKEND_PLACEHOLDERS)
+    if create and result != values:
+        atomic_write(path, json.dumps({"backends": result}, ensure_ascii=False, indent=2) + "\n")
     return result
 
 
@@ -1338,10 +1344,6 @@ def backend_write_config(path, values):
         value = backend_address(value)
         if value not in clean:
             clean.append(value)
-    # 保留三个占位槽位，用户地址仍按原顺序持久化，列表可继续增加。
-    for placeholder in BACKEND_PLACEHOLDERS:
-        if placeholder not in clean:
-            clean.append(placeholder)
     atomic_write(path, json.dumps({"backends": clean}, ensure_ascii=False, indent=2) + "\n")
     return clean
 
@@ -1364,10 +1366,20 @@ def backend_request(url, method="GET", payload=None, timeout=10):
 
 def backend_json(url, method="GET", payload=None, timeout=10):
     status, headers, raw = backend_request(url, method, payload, timeout)
+    if not 200 <= status < 300:
+        raise ValueError(f"HTTP {status}")
     try:
         value = json.loads(raw.decode("utf-8")) if raw.strip() else {}
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError("后端返回格式不是 JSON。") from exc
+    # 部分后端即使拒绝写入也会返回 HTTP 200，不能把业务错误计为成功。
+    if isinstance(value, dict) and (value.get("success") is False or value.get("ok") is False
+                                    or value.get("status") in ("error", "failed", "fail", "failure")
+                                    or value.get("error")):
+        detail = value.get("error") or value.get("message")
+        if isinstance(detail, dict):
+            detail = detail.get("message") or detail.get("type")
+        raise ValueError(str(detail)[:160] if detail else "后端拒绝了请求。")
     return status, headers, value
 
 
@@ -1381,28 +1393,39 @@ def backend_probe(url, timeout=6):
     except HTTPError as exc:
         return {"url": url, "online": 200 <= exc.code < 400, "status": exc.code,
                 "ms": round((time.perf_counter() - started) * 1000, 1)}
-    except (OSError, URLError, ValueError) as exc:
+    except (OSError, URLError, HTTPException, ValueError) as exc:
         return {"url": url, "online": False, "status": 0,
-                "ms": round((time.perf_counter() - started) * 1000, 1), "error": str(exc)[:120]}
+                "ms": round((time.perf_counter() - started) * 1000, 1), "error": backend_reason(exc)}
+
+
+def backend_reason(exc):
+    """展示错误类型和原因，避免把地址中的参数或整行内容带入提示。"""
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code} {exc.reason}"
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "连接超时"
+    message = re.sub(r"\S+://\S+", "（地址已隐藏）", str(exc).strip())
+    return type(exc).__name__ + (" · " + message[:160] if message else "")
 
 
 def _backend_items(payload, keys):
     value = payload
-    if isinstance(payload, dict):
+    while isinstance(value, dict):
         for key in keys:
-            if key in payload:
-                value = payload[key]
+            if key in value:
+                value = value[key]
                 break
         else:
-            value = [payload] if any(key in payload for key in ("name", "title", "content", "nodes", "url")) else []
-    if isinstance(value, dict):
-        if isinstance(value.get("items"), list):
-            value = value["items"]
-        elif isinstance(value.get("data"), list):
-            value = value["data"]
-        else:
-            value = []
-    return value if isinstance(value, list) else []
+            if any(key in value for key in ("name", "title", "content", "nodes", "url")):
+                return [value]
+            if not value:
+                return []
+            raise ValueError("未找到条目列表。")
+    if not isinstance(value, list):
+        raise ValueError("条目列表格式有误。")
+    return value
 
 
 def _backend_item(item, index, kind, backend):
@@ -1410,42 +1433,56 @@ def _backend_item(item, index, kind, backend):
         name, content, url, count = f"{kind}-{index}", item, "", None
     elif isinstance(item, dict):
         name = str(item.get("name") or item.get("title") or item.get("id") or f"{kind}-{index}")
-        content = item.get("content", item.get("text", item.get("nodes", "")))
+        content = item.get("content") or item.get("text") or item.get("nodes") or ""
         if isinstance(content, list):
-            content = "\n".join(str(value) for value in content)
+            content = "\n".join(value for value in content if isinstance(value, str))
         if not isinstance(content, str):
             content = ""
         url = item.get("url") or item.get("download") or item.get("link") or ""
         count = item.get("count", item.get("nodeCount", item.get("nodes_count")))
+        if not isinstance(count, (int, str)):
+            count = None
     else:
-        name, content, url, count = f"{kind}-{index}", "", "", None
-    if url and not str(url).startswith(("http://", "https://")):
-        url = backend.rstrip("/") + "/" + str(url).lstrip("/")
+        raise ValueError("条目格式有误。")
+    if not isinstance(url, str) or len(url.splitlines()) > 1:
+        url = ""
+    if url and not url.startswith(("http://", "https://")):
+        url = backend + "/" + url.lstrip("/")
     if not url:
-        url = backend.rstrip("/") + "/download/" + quote(name, safe="") + "?target=Loon"
-    return {"name": name, "content": content, "url": url, "count": count, "kind": kind}
+        # 与原解析器匹配，请求逐行 URI 或其 Base64 表示。
+        path = "/download/collection/" if kind == "组合" else "/download/"
+        url = backend + path + quote(name, safe="") + "?target=URI"
+    return {"name": name, "content": content, "url": url, "count": count, "kind": kind,
+            "is_filtered": name.endswith(BACKEND_SUFFIX)}
 
 
-def backend_catalog(backend, timeout=10):
+def backend_catalog(backend, timeout=10, counts=True):
     backend = backend_address(backend)
     result = {"backend": backend, "subscriptions": [], "collections": [], "warnings": []}
     for key, endpoint, keys in (
             ("subscriptions", "/api/subs", ("subs", "subscriptions", "items", "data")),
             ("collections", "/api/collections", ("collections", "items", "data"))):
+        kind = "订阅" if key == "subscriptions" else "组合"
         try:
             _, _, payload = backend_json(backend + endpoint, timeout=timeout)
-            kind = "订阅" if key == "subscriptions" else "组合"
-            result[key] = [_backend_item(value, index + 1, kind, backend)
-                           for index, value in enumerate(_backend_items(payload, keys))]
-        except (HTTPError, OSError, URLError, ValueError) as exc:
-            result["warnings"].append(endpoint + " · " + str(exc)[:160])
-    names = {(item["kind"], item["name"])
-             for group in (result["subscriptions"], result["collections"]) for item in group}
-    for group in (result["subscriptions"], result["collections"]):
-        for item in group:
-            if item["count"] is None and item["content"]:
-                item["count"] = len(collect([item["content"]], None)[0])
-            item["filtered"] = (item["kind"], item["name"] + BACKEND_SUFFIX) in names
+            rows = _backend_items(payload, keys)
+        except Exception as exc:
+            result["warnings"].append(kind + "列表 · " + backend_reason(exc))
+            continue
+        names = set()
+        for index, value in enumerate(rows, 1):
+            try:
+                item = _backend_item(value, index, kind, backend)
+                if item["name"] in names:
+                    raise ValueError("同名条目重复，已略过。")
+                if counts and item["count"] is None and item["content"]:
+                    item["count"] = len(collect([item["content"]], None)[0])
+                names.add(item["name"])
+                result[key].append(item)
+            except Exception as exc:
+                result["warnings"].append(f"{kind}第 {index} 项 · " + backend_reason(exc))
+        for item in result[key]:
+            item["filtered"] = not item["is_filtered"] and item["name"] + BACKEND_SUFFIX in names
     return result
 
 
@@ -1453,7 +1490,7 @@ def backend_item_text(item, timeout):
     if item.get("content"):
         return item["content"]
     status, _, raw = backend_request(item["url"], timeout=max(timeout, 10))
-    if status >= 400:
+    if not 200 <= status < 300:
         raise ValueError(f"HTTP {status}")
     return raw.decode("utf-8-sig")
 
@@ -1463,50 +1500,107 @@ def backend_upload(backend, item, content, timeout):
     endpoint = "/api/collections" if item["kind"] == "组合" else "/api/subs"
     payload = {"name": output_name, "content": content, "source_name": item["name"],
                "kind": item["kind"], "replace": True}
-    status, _, response = backend_json(backend + endpoint, "POST", payload, timeout=max(timeout, 10))
-    if status >= 400:
-        raise ValueError(f"HTTP {status}")
-    return {"source": item["name"], "name": output_name,
-            "count": len([line for line in content.splitlines() if line.strip()]), "response": response}
+    backend_json(backend + endpoint, "POST", payload, timeout=max(timeout, 10))
+    return {"source": item["name"], "name": output_name, "kind": item["kind"],
+            "count": sum(bool(line.strip()) for line in content.splitlines())}
 
 
-def backend_pipeline(backend, args, cancel, notify):
-    """一次手动流水线，调用原有 collect/run_checks，不创建常驻任务。"""
-    catalog = backend_catalog(backend, timeout=max(args.timeout, 10))
-    # 已存在的筛选版只用于展示对应关系，避免再次运行生成「-筛选版-筛选版」。
-    items = [item for item in catalog["subscriptions"] + catalog["collections"]
-             if not item["name"].endswith(BACKEND_SUFFIX)]
+def backend_selection(selected):
+    """按类型和名称匹配。空选择、缺失选择或同一目标的两份内容均不能触发写入。"""
+    if not isinstance(selected, list) or not selected:
+        raise ValueError("请先勾选要处理的条目。")
+    keys = set()
+    for value in selected:
+        if not isinstance(value, dict):
+            raise ValueError("筛选条目格式有误。")
+        kind, name = value.get("kind"), value.get("name")
+        if kind not in ("订阅", "组合") or not isinstance(name, str) or not name:
+            raise ValueError("筛选条目格式有误。")
+        keys.add((kind, name))
+    if any((kind, name + BACKEND_SUFFIX) in keys for kind, name in keys):
+        raise ValueError("原条目与对应筛选版只能勾选其中一个。")
+    return keys
+
+
+def backend_pipeline(backend, args, cancel, notify, selected=None):
+    """手动逐条处理。step 是条目阶段，整个任务的 phase 只由面板管理。"""
+    send = notify or (lambda **_: None)
+    selected_keys = backend_selection(selected)
+    catalog = backend_catalog(backend, timeout=max(args.timeout, 10), counts=False)
+    by_key = {(item["kind"], item["name"]): item
+              for item in catalog["subscriptions"] + catalog["collections"]}
+    keys = [key for key in by_key if key in selected_keys] + sorted(selected_keys - by_key.keys())
     warnings = list(catalog["warnings"])
     completed, uploads = [], []
     local_args = argparse.Namespace(timeout=args.timeout, workers=args.workers, jitter=args.jitter,
-                                    retry=False, cache=0, baseline=None,
-                                    probe_url=getattr(args, "probe_url", DEFAULT_PROBE_URL),
-                                    probe_target=getattr(args, "probe_target", None))
-    for index, item in enumerate(items, 1):
+                                    retry=False, cache=0, baseline=None, probe_url=args.probe_url,
+                                    probe_target=args.probe_target)
+    detected = failed = 0
+    interrupted = False
+
+    def report(step, label, done=0, total=0, ok=0):
+        send(step=step, stage=f"{label} {index}/{len(keys)} · {kind} · {name}",
+             item=index, items=len(keys), done=done, total=total, ok=ok,
+             detected=detected, uploaded=len(uploads), failed=failed, warnings=warnings.copy())
+
+    def progress(**state):
+        report("detect", "检测", state["done"], state["total"], state["ok"])
+
+    for index, (kind, name) in enumerate(keys, 1):
         if cancel.is_set():
             break
-        notify(stage=f"读取 {index}/{len(items)} · {item['name']}", done=index - 1, total=len(items), ok=0)
+        stage = "读取"
+        report("read", stage)
         try:
+            item = by_key.get((kind, name))
+            if item is None:
+                raise ValueError("当前列表没有这项，请刷新条目。")
             text = backend_item_text(item, args.timeout)
-            nodes, stats = collect([text], getattr(args, "pattern", None))
-            def progress(**state):
-                state.update(stage=f"检测 {index}/{len(items)} · {item['name']}",
-                             item=index, items=len(items), invalid=stats["invalid"])
-                notify(**state)
-            results, _, interrupted = run_checks(nodes, local_args, {}, notify=progress, cancel=cancel)
-            if interrupted or cancel.is_set():
+            if cancel.is_set():
                 break
-            usable = [node["raw"] for node, result in zip(nodes, results)
-                      if result and result.get("status") == "ok"]
-            filtered = "".join(line + "\n" for line in usable)
-            uploads.append(backend_upload(backend, item, filtered, args.timeout))
-            completed.append({"name": item["name"], "kind": item["kind"], "total": len(nodes),
-                              "usable": len(usable), "invalid": stats["invalid"],
-                              "filtered": item["name"] + BACKEND_SUFFIX})
-        except (HTTPError, OSError, URLError, ValueError) as exc:
-            warnings.append(item["name"] + " · " + str(exc)[:160])
+            if not text.strip():
+                raise ValueError("内容为空，未覆盖筛选版。")
+            if item["is_filtered"]:
+                # 用户显式勾选的筛选版保持原文，不再解析或测量。
+                filtered = text
+                total = usable = sum(bool(line.strip()) for line in text.splitlines())
+                invalid = 0
+            else:
+                stage = "解析"
+                nodes, stats = collect([text], getattr(args, "pattern", None))
+                total, invalid = len(nodes), stats["invalid"]
+                if not total:
+                    raise ValueError(f"没有可检测的条目（未识别 {invalid} 行），未覆盖筛选版。")
+                stage = "检测"
+                report("detect", stage, total=total)
+                results, _, interrupted = run_checks(nodes, local_args, {}, notify=progress, cancel=cancel)
+                if interrupted or cancel.is_set():
+                    break
+                detected += 1
+                good = [(result["ms"], node["raw"]) for node, result in zip(nodes, results)
+                        if result and result.get("status") == "ok"]
+                if not good:
+                    reasons = Counter(r["reason"] for r in results if r and r.get("reason"))
+                    detail = "、".join(f"{reason} {n}" for reason, n in reasons.most_common(3))
+                    raise ValueError("无可用条目，未覆盖筛选版。" + detail)
+                usable = len(good)
+                filtered = "".join(line + "\n" for _, line in sorted(good, key=lambda pair: pair[0]))
+            stage = "回传"
+            report("upload", stage, total, total, usable)
+            if cancel.is_set():
+                break
+            uploaded = backend_upload(backend, item, filtered, args.timeout)
+            uploads.append(uploaded)
+            completed.append({"name": name, "kind": kind, "total": total, "usable": usable,
+                              "invalid": invalid, "filtered": uploaded["name"], "direct": item["is_filtered"]})
+        except Exception as exc:
+            failed += 1
+            warnings.append(f"{kind} · {name} · {stage}失败 · " + backend_reason(exc))
+            report("error", stage + "失败")
     return {"backend": backend, "results": completed, "uploads": uploads, "warnings": warnings,
-            "interrupted": cancel.is_set()}
+            "interrupted": interrupted or cancel.is_set(), "items": len(keys),
+            "detected": detected, "failed": failed}
+
 
 def store_url(value):
     """仅在用户主动打开时交给系统，不用此地址发起任何检测。"""
@@ -2561,24 +2655,60 @@ PANEL_STYLE = r"""
 BACKEND_TOOLS = r"""
 <section id="backendService" class="card backendService" aria-labelledby="backendTitle">
   <div class="between title-row"><h2 id="backendTitle"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.1M7 17h.1"/></svg>后端服务</h2><small>手动筛选</small></div>
-  <div class="backendAdd"><input id="backendUrl" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入后端地址（HTTP 或 HTTPS）"><button id="backendSave" class="primary">保存</button></div>
+  <div class="backendAdd" id="backendAdd"><input id="backendUrl" type="url" inputmode="url" aria-label="后端地址" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入后端地址（HTTP 或 HTTPS）"><button id="backendSave" class="primary">保存</button></div>
+  <button id="backendEditCancel" class="link" hidden>取消编辑</button>
   <p id="backendMessage" class="sub" role="status"></p>
   <div id="backendList"><p class="empty">正在读取后端服务列表。</p></div>
   <section id="backendDetail" hidden>
     <div class="between backendDetailHead"><div><b id="backendName"></b><p id="backendStatus" class="sub"><span id="backendDetailDot" class="backendDot"></span><span id="backendStatusText"></span></p></div><button id="backendBack" class="link">返回列表</button></div>
-    <div class="actions"><button id="backendRefresh">刷新条目</button><button id="backendRun" class="primary">筛选并回传</button></div>
+    <p class="sub">只处理勾选项，原条目保留。勾选「-筛选版」会原样覆盖同名版本，不再检测。</p>
+    <div class="actions"><button id="backendRefresh">刷新条目</button><button id="backendRun" class="primary" disabled>筛选并回传</button></div>
     <p id="backendJobMessage" class="sub" role="status"></p>
+    <p id="backendCounts" class="sub"></p>
+    <progress id="backendProgress" aria-label="条目处理进度" hidden></progress>
+    <button id="backendResume" class="link" hidden>重新查看进度</button>
+    <button id="backendCancel" class="link" hidden>停止筛选</button>
+    <div id="backendWarnings" role="alert"></div>
     <div id="backendCatalog"><p class="empty">请选择后端服务。</p></div>
   </section>
 </section>
 """
 
 BACKEND_STYLE = r"""
+#backendService .backendPick{accent-color:#6454ff}
 /* 后端模块沿用浅色 siboot 卡片，仅增加暗色顶栏、等宽数值和轮廓发光。 */
 #backendService{position:relative;overflow:hidden;background:linear-gradient(145deg,#f9fbff,#eef6ff);border-color:#c9dff2}
 #backendService:before{content:"";position:absolute;inset:0 0 auto;height:3px;background:linear-gradient(90deg,#6454ff,#53f6e1);opacity:.9}
-.backendAdd{display:flex;gap:8px;align-items:center;margin:2px 0 8px}.backendAdd input{min-width:0;flex:1;height:44px;border:1px solid var(--line);border-radius:12px;padding:0 12px;background:#fff;color:var(--fg);font-size:14px}.backendAdd button{width:70px;flex:0 0 70px;min-height:44px;padding:8px 12px}
-#backendList{display:grid;gap:8px}.backendEntry{border:1px solid #cfe1f2;border-radius:14px;padding:12px 13px;background:#ffffffbf;cursor:pointer;transition:border-color .16s,box-shadow .16s}.backendEntry:hover{border-color:#6454ff;box-shadow:0 0 0 3px #6454ff12}.backendEntry .url{font-size:14px;font-weight:620;word-break:break-all}.backendEntry .meta{font-size:12px;color:var(--muted);margin-top:4px;font-family:ui-monospace,monospace}.backendEntry .remove{font-size:12px;color:var(--red);padding:4px 2px;background:transparent}.backendDot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#9badc1}.backendDot.online{background:#21b66c;box-shadow:0 0 8px #21b66c}.backendDot.offline{background:#d76169;box-shadow:0 0 8px #d76169}.backendDetailHead{padding:9px 0 4px;border-top:1px solid #d8e7f4;margin-top:10px}.backendDetailHead b{font-size:15px;word-break:break-all}.backendGroup{margin-top:12px}.backendGroup h3{font-size:14px;margin:0 0 7px;color:#3d5874}.backendItem{border:1px solid #d4e3f1;border-radius:12px;padding:10px 11px;background:#fff;margin-bottom:7px}.backendItem .count{font:13px ui-monospace,monospace;color:#315f91}.backendItem .pair{font-size:12px;color:#6454ff;margin-top:4px}.backendItem .itemUrl{font:11px ui-monospace,monospace;color:#7188a1;word-break:break-all;margin-top:4px}
+.backendAdd{display:flex;gap:8px;align-items:center;margin:2px 0 8px}
+.backendAdd input{min-width:0;flex:1;height:44px;border:1px solid var(--line);border-radius:12px;padding:0 12px;background:#fff;color:var(--fg);font-size:16px}
+.backendAdd button{width:70px;flex:0 0 70px;min-height:44px;padding:8px 12px;border-radius:12px}
+#backendList{display:grid;gap:8px;margin:10px 0}
+.backendEntry,.backendItem{border:1px solid #d4e3f1;border-radius:14px;padding:8px 11px;background:#ffffffdb}
+.backendEntry:hover{border-color:#6454ff;box-shadow:0 0 0 3px #6454ff12}
+.backendEntry .address{flex:1;padding:2px 0;text-align:left;background:transparent;word-break:break-all}
+.backendEntry .address span{display:block}
+.backendEntry .url{font-size:14px;font-weight:620}
+.backendEntry .meta,#backendStatus,#backendCounts{font:12px/1.6 ui-monospace,monospace;color:var(--muted);margin-top:3px}
+.backendEntry .link,#backendBack,#backendRefresh,.backendItem .count{flex:none;white-space:nowrap}
+.backendEntry .link{font-size:13px;padding:4px 2px}
+.backendEntry .remove,#backendCancel{color:var(--red)}
+.backendDot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#9badc1}
+.backendDot.online{background:#21b66c;box-shadow:0 0 8px #21b66c}
+.backendDot.offline{background:#d76169;box-shadow:0 0 8px #d76169}
+.backendDetailHead{margin-bottom:9px}
+.backendDetailHead b{font-size:15px;word-break:break-all}
+#backendDetail .actions{margin:12px 0}
+#backendRun{flex:1;width:auto;min-height:44px;font-size:15px;border-radius:13px}
+#backendJobMessage:not(:empty){font-weight:600;color:#284f82}
+#backendWarnings:not(:empty){color:#a33131;background:#fff1f0;border-radius:12px;margin:8px 0;padding:10px;font-size:13px;max-height:200px;overflow:auto}
+#backendWarnings p+p{margin-top:6px}
+#backendProgress{width:100%;height:8px;accent-color:#6454ff}
+.backendGroup{margin-top:12px}
+.backendGroup h3{font-size:14px;margin:0 0 7px;color:#3d5874}
+.backendItem{display:block;margin-bottom:7px;cursor:pointer}
+.backendItem .h{font-size:14px;min-height:30px}
+.backendItem .count{font:13px ui-monospace,monospace;color:#315f91}
+.backendItem .pair{display:block;font-size:12px;color:#5845c6;margin-left:28px}
 """
 
 PROBE_SCRIPT = r"""
@@ -2598,102 +2728,233 @@ $("saveProbe").onclick = saveProbeUrl;
 BACKEND_SCRIPT = r"""
 <script>
 "use strict";
-let backendCurrent = "", backendPollTimer = null;
-function backendText(value) { return String(value ?? ""); }
-function backendMessage(value) { $("backendMessage").textContent = value || ""; }
-function backendJobMessage(value) { $("backendJobMessage").textContent = value || ""; }
-function backendRender(items) {
-  const box = $("backendList"); box.replaceChildren();
-  if (!items.length) { box.append(el("p", "还没有后端地址，请在上方保存。", "empty")); return; }
-  for (const item of items) {
-    const row = el("div", undefined, "backendEntry");
-    const top = el("div", undefined, "between");
-    const left = el("div");
-    const name = el("div", item.url, "url");
-    const state = el("div", undefined, "meta");
-    const dot = el("span", undefined, "backendDot " + (item.online ? "online" : "offline"));
-    state.append(dot, item.online ? `在线 · ${item.status} · ${item.ms} ms` : (item.error || "离线"));
-    left.append(name, state); top.append(left);
-    const remove = el("button", "删除", "remove");
-    remove.onclick = async event => {
-      event.stopPropagation();
-      if (typeof askTool === "function") {
-        if (!await askTool("删除后端服务？", item.url, "删除")) return;
-      }
-      try { await api("backend-delete", {url:item.url}); backendLoad(); }
-      catch (err) { backendMessage(err.userMessage || "删除失败。"); }
-    };
-    top.append(remove); row.append(top);
-    row.onclick = () => backendOpen(item.url, item);
-    box.append(row);
+let backendCurrent = "", backendEditing = "", backendJobId = "", backendPollTimer;
+let backendGeneration = 0, backendCatalogData = null, backendListVersion = 0;
+function backendMessage(value) { $("backendMessage").textContent = value; }
+function backendJobMessage(value) { $("backendJobMessage").textContent = value; }
+function backendWarnings(rows=[]) {
+  $("backendWarnings").replaceChildren(...rows.map(text => el("p",text)));
+}
+function backendEdit(url="") {
+  backendEditing = $("backendUrl").value = url;
+  $("backendEditCancel").hidden = !url;
+  backendMessage(url ? "编辑中，保存后将替换此地址。" : "");
+  if (url) { $("backendUrl").focus(); $("backendUrl").select(); }
+}
+function backendStatus(item) {
+  if (item.placeholder) return "示例地址 · 点此编辑";
+  if (item.online == null) return "正在查询状态…";
+  return [item.online ? "在线" : "离线", item.status ? "HTTP "+item.status : item.error,
+          item.ms == null ? "" : item.ms+" ms"].filter(Boolean).join(" · ");
+}
+function backendPaintStatus(item, state) {
+  const cls = "backendDot" + (item.online == null ? "" : item.online ? " online" : " offline");
+  state.replaceChildren(el("i",undefined,cls),backendStatus(item));
+  if (backendCurrent === item.url) {
+    $("backendDetailDot").className = cls;
+    $("backendStatusText").textContent = backendStatus(item);
   }
 }
 async function backendLoad() {
-  try { const data = await api("backend-list"); backendRender(data.items || []); }
-  catch (err) { backendMessage(err.userMessage || "无法读取后端列表。"); }
+  const version = ++backendListVersion, box = $("backendList");
+  try {
+    const data = await api("backend-list");
+    if (version !== backendListVersion) return;
+    box.replaceChildren();
+    if (!data.items.length) box.append(el("p","还没有后端地址，请在上方保存。","empty"));
+    const pending = [];
+    for (const item of data.items) {
+      const row = el("div",undefined,"backendEntry between");
+      const address = el("button",undefined,"address"), state = el("span",undefined,"meta");
+      address.append(el("span",item.url,"url"),state);
+      address.onclick = () => item.placeholder ? backendEdit(item.url) : backendOpen(item,state);
+      const edit = el("button","编辑","link"), remove = el("button","删除","link remove");
+      edit.onclick = () => backendEdit(item.url);
+      remove.onclick = async () => {
+        if (!await askTool("删除后端服务？",item.url,"删除")) return;
+        try {
+          await api("backend-delete",{url:item.url});
+          if (backendEditing === item.url) backendEdit();
+          backendMessage("已删除。"); backendLoad();
+        } catch (err) { backendMessage(err.userMessage || "删除失败。"); }
+      };
+      row.append(address,edit,remove); box.append(row); backendPaintStatus(item,state);
+      if (!item.placeholder) pending.push([item,state]);
+    }
+    if (data.job && !backendCurrent) {
+      const match = pending.find(([item]) => item.url === data.job.backend);
+      if (match) backendOpen(...match,data.job);
+    }
+    // 先显示已保存地址，再逐个查在线状态。慢地址不妨碍编辑和点选。
+    for (const [item,state] of pending) {
+      if (version !== backendListVersion) return;
+      try { Object.assign(item,await api("backend-probe",{url:item.url})); }
+      catch (err) { item.online = false; item.error = err.userMessage || "状态查询失败"; }
+      if (version === backendListVersion) backendPaintStatus(item,state);
+    }
+  } catch (err) {
+    box.replaceChildren(); backendMessage(err.userMessage || "无法读取后端列表。");
+  }
 }
 async function backendSave() {
-  const value = $("backendUrl").value.trim(); if (!value) { backendMessage("请填写后端地址。"); return; }
-  try { await api("backend-save", {url:value}); $("backendUrl").value = ""; backendMessage("已保存，正在读取状态。"); backendLoad(); }
-  catch (err) { backendMessage(err.userMessage || "地址格式有误。"); }
+  const value = $("backendUrl").value.trim();
+  if ($("backendSave").disabled) return;
+  if (!value) { backendMessage("请填写后端地址。"); return; }
+  $("backendSave").disabled = true;
+  try {
+    const data = {url:value}; if (backendEditing) data.old = backendEditing;
+    await api("backend-save",data);
+    backendEdit(); backendMessage("已保存。"); backendLoad();
+  } catch (err) { backendMessage(err.userMessage || "地址保存失败。"); }
+  finally { $("backendSave").disabled = false; }
 }
-function backendOpen(url, status) {
-  backendCurrent = url; $("backendName").textContent = url;
-  const detailDot = $("backendDetailDot"), detailText = $("backendStatusText");
-  detailDot.className = "backendDot " + (status && status.online ? "online" : "offline");
-  detailText.textContent = status && status.online ? `在线 · ${status.status} · ${status.ms} ms` : "正在读取状态";
-  $("backendDetail").hidden = false; $("backendList").hidden = true; backendLoadCatalog();
+function backendOpen(item,state,job=null) {
+  backendEdit(); backendCurrent = item.url; $("backendName").textContent = item.url;
+  backendPaintStatus(item,state);
+  $("backendDetail").hidden = false;
+  $("backendAdd").hidden = $("backendList").hidden = true;
+  if (job) {
+    $("backendCatalog").replaceChildren();
+    backendJobId = job.id; backendLock(true); backendPoll(job.id);
+  } else backendLoadCatalog();
 }
-function backendClose() { backendCurrent = ""; $("backendDetail").hidden = true; $("backendList").hidden = false; backendJobMessage(""); }
+function backendClose() {
+  ++backendGeneration; backendCurrent = ""; backendCatalogData = null;
+  $("backendDetail").hidden = true; $("backendList").hidden = $("backendAdd").hidden = false;
+  backendClear();
+}
+function backendClear() {
+  backendJobMessage(""); backendWarnings(); $("backendCounts").textContent = "";
+  $("backendProgress").hidden = $("backendResume").hidden = true;
+}
 function backendItemCard(item) {
-  const row = el("div", undefined, "backendItem"), top = el("div", undefined, "between");
-  top.append(el("strong", item.name));
-  top.append(el("span", item.count == null ? "条目数未知" : `${item.count} 条`, "count"));
+  const row = el("label",undefined,"backendItem"), top = el("span",undefined,"between");
+  const title = el("span",undefined,"h"), pick = el("input");
+  pick.type = "checkbox"; pick.className = "backendPick";
+  pick.checked = item.checked ?? !item.is_filtered;
+  pick.dataset.kind = item.kind; pick.dataset.name = item.name;
+  pick.onchange = () => {
+    item.checked = pick.checked;
+    // 一对条目写到同一个目标，后勾选的生效，避免旧版覆盖刚生成的结果。
+    const suffix = "-筛选版";
+    const paired = item.is_filtered ? item.name.slice(0,-suffix.length) : item.name+suffix;
+    if (pick.checked) for (const other of document.querySelectorAll("#backendCatalog .backendPick")) {
+      if (other.dataset.kind === item.kind && other.dataset.name === paired && other.checked) {
+        other.checked = false; other.onchange();
+      }
+    }
+  };
+  title.append(pick,el("strong",item.name)); top.append(title);
+  top.append(el("span",item.count == null ? "数量未知" : item.count+" 条","count"));
   row.append(top);
-  if (item.filtered) row.append(el("div", `对应筛选版：${item.name}-筛选版`, "pair"));
-  row.append(el("div", item.url, "itemUrl")); return row;
+  if (item.is_filtered) row.append(el("span","原样回传，不再检测","pair"));
+  else if (item.filtered) row.append(el("span","已有对应筛选版，回传后更新","pair"));
+  return row;
 }
 function backendRenderCatalog(data) {
+  backendCatalogData = data;
   const box = $("backendCatalog"); box.replaceChildren();
-  for (const [key, title] of [["subscriptions", "订阅列表"], ["collections", "组合列表"]]) {
-    const group = el("div", undefined, "backendGroup"); group.append(el("h3", title));
+  for (const [key,title] of [["subscriptions","订阅列表"],["collections","组合列表"]]) {
+    const group = el("div",undefined,"backendGroup"); group.append(el("h3",title));
     const rows = data[key] || [];
-    if (!rows.length) group.append(el("p", "暂无条目。", "empty"));
+    if (!rows.length) group.append(el("p","暂无条目。","empty"));
     else rows.forEach(item => group.append(backendItemCard(item)));
     box.append(group);
   }
-  if (data.warnings && data.warnings.length) backendJobMessage(data.warnings.join("；"));
 }
 async function backendLoadCatalog() {
-  $("backendCatalog").replaceChildren(el("p", "正在读取条目列表…", "empty"));
-  try { backendRenderCatalog(await api("backend-catalog", {url:backendCurrent})); }
-  catch (err) { backendJobMessage(err.userMessage || "读取条目失败。"); }
+  const generation = ++backendGeneration;
+  backendClear(); backendCatalogData = null;
+  $("backendRun").disabled = $("backendRefresh").disabled = true;
+  $("backendCatalog").replaceChildren(el("p","正在读取条目列表…","empty"));
+  try {
+    const data = await api("backend-catalog",{url:backendCurrent});
+    if (generation !== backendGeneration) return;
+    backendRenderCatalog(data); backendWarnings(data.warnings);
+    $("backendRun").disabled = !document.querySelector("#backendCatalog .backendPick");
+  } catch (err) {
+    if (generation !== backendGeneration) return;
+    $("backendCatalog").replaceChildren(); backendWarnings([err.userMessage || "读取条目失败。"]);
+  } finally { if (generation === backendGeneration) $("backendRefresh").disabled = false; }
+}
+function backendLock(busy) {
+  $("backendRun").disabled = busy || !backendCatalogData;
+  $("backendBack").disabled = $("backendRefresh").disabled = busy;
+  for (const pick of document.querySelectorAll("#backendCatalog .backendPick")) pick.disabled = busy;
+  $("backendCancel").hidden = !busy; $("backendCancel").disabled = !backendJobId;
+  if (!busy) backendJobId = "";
 }
 async function backendRun() {
-  if (!backendCurrent) return;
-  $("backendRun").disabled = true; backendJobMessage("正在拉取、测量并回传，请保持页面打开…");
+  if (!backendCurrent || $("backendRun").disabled) return;
+  const selected = [...document.querySelectorAll("#backendCatalog .backendPick:checked")]
+    .map(input => ({kind:input.dataset.kind,name:input.dataset.name}));
+  if (!selected.length) { backendJobMessage("请先勾选要处理的条目。"); return; }
+  const settings = {probe_url:$("probeUrl").value.trim()};
+  for (const id of ["timeout","workers","jitter","probeUrl"]) {
+    if (!$(id).reportValidity()) { backendJobMessage("请检查检测设置。"); return; }
+    if (id !== "probeUrl") settings[id] = $(id).valueAsNumber;
+  }
+  backendClear(); backendLock(true); backendJobMessage("正在读取所选条目，请保持页面打开…");
   try {
-    const state = await api("backend-pipeline", {url:backendCurrent});
+    const state = await api("backend-pipeline",{url:backendCurrent,selected,...settings});
+    backendJobId = state.id; $("backendCancel").disabled = false;
     backendPoll(state.id);
-  } catch (err) { $("backendRun").disabled = false; backendJobMessage(err.userMessage || "未能启动筛选。"); }
+  } catch (err) { backendLock(false); backendWarnings([err.userMessage || "未能确认是否启动，请刷新页面查看。"]); backendJobMessage(""); }
+}
+function backendApplyUploads(result) {
+  if (!backendCatalogData) {
+    $("backendCatalog").replaceChildren(el("p","可点「刷新条目」查看最新列表。","empty"));
+    return;
+  }
+  for (const [index,item] of result.uploads.entries()) {
+    const rows = backendCatalogData[item.kind === "组合" ? "collections" : "subscriptions"];
+    const source = rows.find(r => r.name === item.source);
+    if (source && !source.is_filtered) {
+      source.filtered = true;
+      if (source.count == null) source.count = result.results[index].total;
+    }
+    const target = rows.find(r => r.name === item.name);
+    if (target) target.count = item.count;
+    else rows.push({name:item.name,kind:item.kind,count:item.count,is_filtered:true});
+  }
+  backendRenderCatalog(backendCatalogData);
 }
 async function backendPoll(id) {
-  clearTimeout(backendPollTimer);
+  clearTimeout(backendPollTimer); $("backendResume").hidden = true;
   try {
-    const state = await api("backend-pipeline-status", {id});
-    if (state.phase === "running") { backendJobMessage(state.stage || "正在处理…"); backendPollTimer = setTimeout(() => backendPoll(id), 500); return; }
-    $("backendRun").disabled = false;
-    if (state.phase === "done") {
-      backendJobMessage(`已完成 ${state.result.results.length} 条，回传 ${state.result.uploads.length} 条${state.result.warnings.length ? " · " + state.result.warnings.join("；") : ""}`);
-      backendLoadCatalog();
-    } else backendJobMessage(state.message || "筛选未完成。");
-  } catch (err) { $("backendRun").disabled = false; backendJobMessage(err.userMessage || "无法读取筛选进度。"); }
+    const state = await api("backend-pipeline-status",{id});
+    if (id !== backendJobId) return;
+    const {items,detected,uploaded,failed} = state;
+    backendWarnings(state.warnings);
+    $("backendCounts").textContent = `共 ${items} 项 · 已检测 ${detected} · 已回传 ${uploaded} · 失败 ${failed}`;
+    const bar = $("backendProgress");
+    bar.max = items; bar.value = uploaded + failed; bar.hidden = false;
+    if (state.phase === "running") {
+      const inner = state.step === "detect" ? ` · 已测 ${state.done}/${state.total}，可用 ${state.ok}` : "";
+      backendJobMessage(state.stage + inner);
+      backendPollTimer = setTimeout(() => backendPoll(id),400);
+      return;
+    }
+    backendLock(false);
+    backendJobMessage(state.message || "筛选未完成。");
+    if (state.phase === "done") backendApplyUploads(state.result);
+  } catch (err) {
+    backendJobMessage(err.userMessage || "进度查询中断，可重新查看，不会重复提交。");
+    $("backendResume").hidden = false; $("backendBack").disabled = false;
+  }
 }
 $("backendSave").onclick = backendSave;
+$("backendEditCancel").onclick = () => backendEdit();
 $("backendUrl").addEventListener("keydown", event => { if (event.key === "Enter") backendSave(); });
-$("backendBack").onclick = backendClose;
+$("backendBack").onclick = () => { backendLock(false); backendClose(); };
 $("backendRefresh").onclick = backendLoadCatalog;
 $("backendRun").onclick = backendRun;
+$("backendResume").onclick = () => { $("backendBack").disabled = true; backendPoll(backendJobId); };
+$("backendCancel").onclick = async () => {
+  $("backendCancel").disabled = true;
+  try { await api("backend-pipeline-cancel",{id:backendJobId}); }
+  catch (err) { $("backendCancel").disabled = false; backendWarnings([err.userMessage || "停止请求未确认。"]); }
+};
 backendLoad();
 </script>
 """
@@ -2825,7 +3086,7 @@ function problem(err) {
 }
 async function api(action, extra={}) {
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(),15000);
+  const timer = setTimeout(() => abort.abort(),action === "backend-catalog" ? 130000 : 15000);
   try {
     const res = await fetch(location.pathname, {method:"POST",cache:"no-store",signal:abort.signal,
       headers:{"Content-Type":"application/json"},body:JSON.stringify({action,job,...extra})});
@@ -3682,6 +3943,9 @@ class Panel:
     def exit_busy(self):
         return any(run.snapshot()["running"] for run in self.exits.values())
 
+    def backend_busy(self):
+        return self.backend_job_state["phase"] == "running"
+
     def report_action(self, action, data):
         """首页可以独立测出口，报告页的应用跳转仍需本轮报告。"""
         if action in ("exit-start", "exit-status"):
@@ -3694,6 +3958,8 @@ class Panel:
         if self.exit_busy():
             raise ValueError("正在检测出口，请等本轮结束再切换应用或开始其他检测。")
         if action == "exit-start":
+            if self.backend_busy():
+                raise ValueError("后端筛选进行中，请结束后再测出口。")
             mode = data.get("mode")
             if mode not in ("purity", "media") or data.get("confirmed") is not True:
                 raise ValueError("请确认已开启 Loon 并选好节点。")
@@ -3745,43 +4011,74 @@ class Panel:
         config_path = backend_config_path(self.args.data_dir)
         if action == "backend-list":
             values = backend_read_config(config_path, create=True)
-            return {"items": [backend_probe(value) for value in values]}
+            items = [{"url": value, "placeholder": value in BACKEND_PLACEHOLDERS} for value in values]
+            return {"items": items, "job": self.backend_job_state.copy() if self.backend_busy() else None}
         if action == "backend-save":
             value = backend_address(data.get("url"))
             values = backend_read_config(config_path, create=True)
-            backend_write_config(config_path, values + [value])
+            old = data.get("old")
+            if old is not None:
+                old = backend_address(old)
+                if old not in values:
+                    raise ValueError("原地址已删除，请重新添加。")
+                if value != old and value in values:
+                    raise ValueError("该地址已保存，原地址未修改。")
+                values[values.index(old)] = value
+            elif values == list(BACKEND_PLACEHOLDERS) and value not in BACKEND_PLACEHOLDERS:
+                values = [value]
+            else:
+                values.append(value)
+            backend_write_config(config_path, values)
             return {"saved": True, "url": value}
         if action == "backend-delete":
             value = backend_address(data.get("url"))
             values = [item for item in backend_read_config(config_path, create=True) if item != value]
             backend_write_config(config_path, values)
             return {"deleted": True}
-        if action == "backend-catalog":
-            return backend_catalog(backend_address(data.get("url")), timeout=max(self.args.timeout, 10))
         if action == "backend-pipeline-status":
             if not self.backend_job or data.get("id") != self.backend_job:
                 raise ValueError("没有这次筛选任务。")
             return self.backend_job_state.copy()
         if action == "backend-pipeline-cancel":
-            if self.backend_job:
+            if self.backend_job and data.get("id") == self.backend_job:
                 self.backend_job_cancel.set()
+            else:
+                raise ValueError("没有这次筛选任务。")
             return {"ok": True}
         if action == "backend-pipeline":
             if self.state["phase"] == "running":
                 raise ValueError("入口检测进行中，请完成后再筛选后端条目。")
-            if self.backend_job_state.get("phase") == "running":
+            if self.exit_busy():
+                raise ValueError("出口检测进行中，请结束后让 Loon 走 DIRECT 再筛选。")
+            if self.backend_busy():
                 raise ValueError("已有后端筛选任务，请等待完成。")
             backend = backend_address(data.get("url"))
+            if backend in BACKEND_PLACEHOLDERS:
+                raise ValueError("请先编辑示例地址。")
+            selected = data.get("selected")
+            keys = backend_selection(selected)
+            # 在启动前固定本轮设置。后续编辑测活链接不会改变进行中的任务。
+            options = argparse.Namespace(**vars(self.args))
+            for key in ("workers", "timeout", "jitter", "probe_url"):
+                if key in data:
+                    setattr(options, key, data[key])
+            if (type(options.workers) is not int or type(options.timeout) not in (int, float)
+                    or type(options.jitter) not in (int, float)):
+                raise ValueError("请检查检测设置，并发须为整数。")
+            options.baseline = "off"
+            configure(options, {})
             self.backend_job = secrets.token_urlsafe(12)
             self.backend_job_cancel = threading.Event()
             self.backend_job_state = {"id": self.backend_job, "phase": "running", "stage": "准备读取",
+                                      "backend": backend, "items": len(keys), "step": "catalog",
+                                      "detected": 0, "uploaded": 0, "failed": 0, "warnings": [],
                                       "result": None, "message": ""}
-            thread = threading.Thread(target=self.run_backend, args=(backend,), daemon=True)
+            thread = threading.Thread(target=self.run_backend, args=(backend, selected, options), daemon=True)
             self.backend_job_thread = thread
             try:
                 thread.start()
-            except RuntimeError:
-                self.backend_job_state.update(phase="error", message="无法启动筛选任务。")
+            except RuntimeError as exc:
+                self.backend_job_state.update(phase="error", message="无法启动筛选任务 · " + backend_reason(exc))
             return self.backend_job_state.copy()
         raise ValueError("后端服务动作无效。")
 
@@ -3789,16 +4086,18 @@ class Panel:
         with self.lock:
             self.backend_job_state.update(values)
 
-    def run_backend(self, backend):
+    def run_backend(self, backend, selected, options):
         try:
-            result = backend_pipeline(backend, self.args, self.backend_job_cancel,
-                                      lambda **state: self.update_backend(**state))
-            self.update_backend(phase="done", stage="已完成", result=result,
-                                message="已完成" if not result.get("interrupted") else "已取消")
-        except (HTTPError, OSError, URLError, ValueError) as exc:
-            self.update_backend(phase="error", message=str(exc)[:240], result=None)
+            result = backend_pipeline(backend, options, self.backend_job_cancel,
+                                      self.update_backend, selected)
+            message = "已取消" if result["interrupted"] else "处理结束"
+            self.update_backend(phase="done", stage=message, result=result, message=message,
+                                detected=result["detected"], uploaded=len(result["uploads"]),
+                                failed=result["failed"], warnings=result["warnings"])
         except Exception as exc:
-            self.update_backend(phase="error", message=f"筛选未完成（{type(exc).__name__}）。", result=None)
+            self.update_backend(phase="error", message="筛选未完成 · " + backend_reason(exc), result=None)
+        finally:
+            self.last = time.monotonic()
 
     def update(self, **values):
         with self.lock:
@@ -3862,6 +4161,24 @@ class Panel:
         if not isinstance(data, dict):
             raise ValueError("面板数据格式有误。")
         action = data.get("action")
+        # 慢请求不能占用面板锁，否则首页初始化、查询进度和取消都会被阻塞。
+        if action in ("backend-probe", "backend-catalog"):
+            with self.lock:
+                if self.closed.is_set():
+                    raise ValueError("面板已关闭。")
+                self.last = time.monotonic()
+                backend = backend_address(data.get("url"))
+                if backend in BACKEND_PLACEHOLDERS:
+                    raise ValueError("请先编辑示例地址。")
+                timeout = max(self.args.timeout, 10)
+            if action == "backend-probe":
+                return backend_probe(backend)
+            catalog = backend_catalog(backend, timeout=timeout)
+            # 展示列表只需要名称、计数和配对信息，避免把整份原文带入页面。
+            for item in catalog["subscriptions"] + catalog["collections"]:
+                item.pop("content", None)
+                item.pop("url", None)
+            return catalog
         with self.lock:
             self.last = time.monotonic()
             if self.closed.is_set():
@@ -3891,8 +4208,10 @@ class Panel:
             if self.state["phase"] == "running":
                 raise ValueError("已有检测正在进行，请等待完成或先取消。")
             if action == "start":
+                if self.backend_busy():
+                    raise ValueError("正在筛选后端条目，请等待本轮结束。")
                 if self.exit_busy():
-                    raise ValueError("正在检测出口，请稍后关闭 Loon 再测节点。")
+                    raise ValueError("正在检测出口，请结束后让 Loon 走 DIRECT 再测入口。")
                 return self.start(data)
             if action == "saved":
                 links = read_dict(self.settings).get("urls", [])
@@ -3904,6 +4223,7 @@ class Panel:
                 config.pop("urls", None)
                 atomic_write(self.settings, json.dumps(config))
             elif action == "close":
+                self.backend_job_cancel.set()
                 self.closed.set()
             elif action != "cancel":
                 raise ValueError("当前没有可读取的检测结果。")
@@ -3915,8 +4235,7 @@ def serve_panel(args, baseline):
     from socketserver import TCPServer
 
     panel = Panel(args, baseline)
-    # 真正启动图形面板时即生成后端配置模板，单元自测不会写入使用者目录。
-    backend_read_config(backend_config_path(args.data_dir), create=True)
+    # 后端配置只在卡片读取时初始化，配置问题不影响原有检测和报告。
     mobile = not args.no_open and _in_ashell(args)
     path = "/" + secrets.token_urlsafe(24)
 
@@ -4014,7 +4333,8 @@ def serve_panel(args, baseline):
                         ui = None
                         ui = _fallback_panel(url, args, panel, "全屏视图连接中断")
                 with panel.lock:
-                    if panel.state["phase"] != "running" and not panel.exit_busy() and time.monotonic() - panel.last > 900:
+                    if (panel.state["phase"] != "running" and not panel.exit_busy()
+                            and not panel.backend_busy() and time.monotonic() - panel.last > 900):
                         panel.closed.set()
         except KeyboardInterrupt:
             print("正在关闭面板并保存进度。")
@@ -4022,6 +4342,7 @@ def serve_panel(args, baseline):
             with panel.lock:
                 panel.closed.set()
                 panel.cancel.set()
+                panel.backend_job_cancel.set()
             _release_ui(ui)
             http.shutdown()
             server.join()
@@ -4029,6 +4350,8 @@ def serve_panel(args, baseline):
                 panel.thread.join()
             if panel.exit_thread:
                 panel.exit_thread.join()
+            if panel.backend_job_thread and panel.backend_job_thread.ident is not None:
+                panel.backend_job_thread.join()
     print("面板已关闭。")
     return 0
 
@@ -4207,7 +4530,7 @@ def run_job(args, saved, entries=None, notify=None, cancel=None):
         print("  ".join(f"{k} {v}" for k, v in report["reasons"].items()))
     if counts["fail"]:
         print("待复活名单", retry_file)
-    print("检测结束，可以手动开回 Loon。报告含凭据，请勿转发。")
+    print("检测结束。报告含凭据，请勿转发。")
     return report, interrupted
 
 
@@ -4558,43 +4881,240 @@ def self_test():
                 self.assertIn('id="openLoon"', report)
                 self.assertIn('id="openStore"', report)
 
-
         def test_probe_url_and_backend_slots(self):
             panel = self.new_panel()
             self.assertEqual(panel.args.probe_url, DEFAULT_PROBE_URL)
             self.assertEqual(probe_target(DEFAULT_PROBE_URL), ("cp.cloudflare.com", 80))
-            saved = "https://example.test/generate_204"
+            root = "https://" + sample_host
+            saved = root + "/generate_204"
             panel.request({"action": "save-probe", "url": saved})
-            self.assertEqual(read_dict(panel.settings)["probe_url"], saved)
+            args = arguments(["--panel", "--data-dir", str(panel.args.data_dir)])
+            configure(args, read_dict(panel.settings))
+            self.assertEqual(args.probe_url, saved)
+            self.assertEqual(args.probe_target, (sample_host, 443))
             self.assertEqual(panel.request({"action": "init"})["probe_url"], saved)
             path = backend_config_path(panel.args.data_dir)
-            slots = backend_read_config(path, create=True)
-            self.assertEqual(len(slots), 3)
-            self.assertTrue(all("example.com" in value for value in slots))
-            kept = backend_write_config(path, ["https://example.test/one"])
-            self.assertIn("https://example.test/one", kept)
-            self.assertGreaterEqual(len(kept), 3)
+            with patch(__name__ + ".backend_request") as network:
+                first = panel.request(dict(action="backend-list"))
+                self.assertEqual(first["items"], [dict(url=root, placeholder=True)])
+                network.assert_not_called()
+            panel.request(dict(action="backend-save", old=root + "/", url=root + "/one/"))
+            self.assertEqual(backend_read_config(path, create=True), [root + "/one"])
+            panel.request(dict(action="backend-delete", url=root + "/one"))
+            self.assertEqual(backend_read_config(path, create=True), [])
+            for name in ("one", "two", "three", "four"):
+                panel.request(dict(action="backend-save", url=root + "/" + name))
+            panel.request(dict(action="backend-save", old=root + "/two", url=root + "/new"))
+            rows = Panel(args, DEFAULT_BASE).request(dict(action="backend-list"))["items"]
+            self.assertEqual([r["url"] for r in rows], [root + "/" + n for n in ("one", "new", "three", "four")])
+
+        def test_backend_legacy_config(self):
+            panel = self.new_panel()
+            root = "https://" + sample_host
+            path = backend_config_path(panel.args.data_dir)
+            old = [root + "/" + name for name in ("aaa", "bbb", "ccc")]
+            backend_write_config(path, old)
+            self.assertEqual(backend_read_config(path, create=True), [root])
+            saved = [root + "/one", root + "/two"]
+            backend_write_config(path, old + saved)
+            self.assertEqual(backend_read_config(path, create=True), saved)
+            self.assertEqual(read_dict(path)["backends"], saved)
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "已保留"):
+                panel.request(dict(action="backend-save", url=root + "/new"))
+            self.assertEqual(path.read_text(encoding="utf-8"), "{")
 
         def test_backend_fake(self):
-            """用内存响应模拟后端，验证目录解析与在线状态，不绑定本机端口。"""
-            sample_node = "".join(("http://", "placeholder-account", "@", "example.com", ":80#sample"))
-            subs_json = json.dumps({"subs": [{"name": "示例条目", "content": sample_node}]},
-                                   ensure_ascii=False).encode("utf-8")
-            backend = "http://example.com/backend"
+            """目录、配对标记和在线状态只使用内存响应。"""
+            sample_node = "".join(("http://", "placeholder-account", "@", sample_host, ":80#sample"))
+            backend = "http://" + sample_host + "/backend"
+            rows = [{"name": "样例", "nodes": [sample_node]}, {"name": "样例" + BACKEND_SUFFIX, "count": 7}]
             replies = {
                 backend: (200, {}, b"ok"),
-                backend + "/api/subs": (200, {}, subs_json),
-                backend + "/api/collections": (200, {}, b'{"collections":[]}'),
+                backend + "/api/subs": (200, {}, json.dumps({"data": {"subs": rows}}).encode()),
+                backend + "/api/collections": (200, {}, json.dumps([dict(name="样例")]).encode()),
             }
-            def fake_request(url, method="GET", payload=None, timeout=10):
-                return replies[url]
-            with patch(__name__ + ".backend_request", side_effect=fake_request):
-                catalog = backend_catalog(backend, timeout=3)
-                self.assertEqual(catalog["subscriptions"][0]["name"], "示例条目")
-                self.assertEqual(catalog["subscriptions"][0]["count"], 1)
-                status = backend_probe(backend, timeout=3)
+            panel = self.new_panel()
+            with patch(__name__ + ".backend_request", side_effect=lambda url, *a, **kw: replies[url]):
+                catalog = panel.request(dict(action="backend-catalog", url=backend))
+                first, other = catalog["subscriptions"]
+                self.assertEqual((first["count"], other["count"]), (1, 7))
+                self.assertTrue(first["filtered"] and other["is_filtered"])
+                self.assertFalse(catalog["collections"][0]["filtered"])
+                self.assertNotIn("content", first)
+                status = panel.request(dict(action="backend-probe", url=backend))
                 self.assertTrue(status["online"])
                 self.assertEqual(status["status"], 200)
+
+        def test_backend_13_items(self):
+            """复现 1/13 后停止的问题。保留真实队列、进度回调、任务线程与面板查询。"""
+            panel = self.new_panel()
+            backend = "https://" + sample_host + "/demo"
+            names = [f"示例{i}" for i in range(1, 14)]
+            rows = [dict(name=name, content=vless) for name in names]
+            selected = [dict(kind="订阅", name=name) for name in names]
+            payloads, snapshots = [], []
+            entered, release = threading.Event(), threading.Event()
+            def request(url, method="GET", payload=None, timeout=10):
+                if method == "POST":
+                    payloads.append(payload)
+                    return 200, {}, b'{"success":true}'
+                return 200, {}, json.dumps(rows if url.endswith("/subs") else []).encode()
+            def measured(*a, **kw):
+                entered.set()
+                if not release.wait(4):
+                    raise TimeoutError
+                return 15, ""
+            def update(**state):
+                Panel.update_backend(panel, **state)
+                if state.get("step"):
+                    snapshots.append((state["step"], panel.backend_job_state["phase"], state["item"]))
+            start = dict(action="backend-pipeline", url=backend, selected=selected, timeout=2.5,
+                         jitter=100, workers=2, probe_url="https://" + sample_host + "/generate_204")
+            with patch(__name__ + ".backend_request", side_effect=request), \
+                    patch.object(Resolver, "resolve", return_value=[ip]), \
+                    patch(__name__ + ".make_context", return_value=True), \
+                    patch(__name__ + "._measure_probe", side_effect=measured) as measure_mock, \
+                    patch.object(panel, "update_backend", side_effect=update), redirect_stdout(StringIO()):
+                job = panel.request(start)
+                query = dict(action="backend-pipeline-status", id=job["id"])
+                try:
+                    self.assertTrue(entered.wait(3))
+                    state = panel.request(query)
+                    self.assertEqual((state["phase"], state["step"], state["item"], state["items"]),
+                                     ("running", "detect", 1, 13))
+                    with self.assertRaisesRegex(ValueError, "已有后端"):
+                        panel.request(start)
+                finally:
+                    release.set()
+                    panel.backend_job_thread.join(5)
+                state = panel.request(query)
+                self.assertEqual(measure_mock.call_count, 26)
+                self.assertEqual(measure_mock.call_args.args[4], 2.5)
+                self.assertEqual(measure_mock.call_args.args[6], (sample_host, 443))
+                self.assertEqual(panel.args.probe_url, DEFAULT_PROBE_URL)
+            self.assertFalse(panel.backend_job_thread.is_alive())
+            self.assertFalse(panel.backend_job_cancel.is_set())
+            self.assertEqual((state["phase"], state["detected"], state["uploaded"], state["failed"]),
+                             ("done", 13, 13, 0))
+            self.assertEqual(state["warnings"], [])
+            self.assertTrue(all(phase == "running" for _, phase, _ in snapshots))
+            self.assertEqual([n for step, _, n in snapshots if step == "upload"], list(range(1, 14)))
+            self.assertEqual([p["name"] for p in payloads], [name + BACKEND_SUFFIX for name in names])
+            self.assertTrue(all(p["replace"] and p["content"] == vless + "\n" for p in payloads))
+
+        def test_backend_pipeline_selection_and_errors(self):
+            """读取、解析、检测和回传出错均继续。筛选版只原样回传，未勾选的条目不处理。"""
+            panel = self.new_panel()
+            backend = "https://" + sample_host + "/demo"
+            rows = [dict(name="读取错误", url="/bad"), dict(name="内容错误", content="坏行"),
+                    dict(name="检测错误", content=ss), dict(name="回传错误", content=trojan),
+                    dict(name="原条目", content="\n".join([trojan, ss, vless])),
+                    dict(name="原条目" + BACKEND_SUFFIX, content="旧内容"),
+                    dict(name="另一条" + BACKEND_SUFFIX, content="原样\n"), dict(name="未选", url="/other")]
+            names = [row["name"] for row in rows if row["name"] not in ("未选", "原条目" + BACKEND_SUFFIX)]
+            selected = [dict(kind="订阅", name=name) for name in names]
+            posted, reads, stages = [], [], []
+            def request(url, method="GET", payload=None, timeout=10):
+                if method == "POST":
+                    posted.append((url, payload))
+                    if payload["source_name"] == "回传错误":
+                        return 200, {}, json.dumps(dict(status="error", message="拒绝写入")).encode()
+                    return 200, {}, b'{}'
+                reads.append(url)
+                if url.endswith("/bad"):
+                    raise RuntimeError("模拟读取失败")
+                if url.endswith("/collections"):
+                    return 200, {}, json.dumps([dict(name="原条目", url="/other")]).encode()
+                return 200, {}, json.dumps(rows).encode()
+            def measured(node, *a, **kw):
+                if node["raw"] == ss:
+                    return _failed("超时")
+                return dict(status="ok", reason="", ms=35 if node["raw"] == trojan else 10)
+            with patch(__name__ + ".backend_request", side_effect=request), \
+                    patch(__name__ + ".measure", side_effect=measured) as probe, redirect_stdout(StringIO()):
+                result = backend_pipeline(backend, panel.args, threading.Event(),
+                                          lambda **state: stages.append(state), selected)
+            self.assertEqual(reads, [backend + path for path in ("/api/subs", "/api/collections", "/bad")])
+            self.assertEqual(probe.call_count, 5)
+            self.assertEqual(result["failed"], 4)
+            self.assertEqual([u["name"] for u in result["uploads"]],
+                             ["原条目" + BACKEND_SUFFIX, "另一条" + BACKEND_SUFFIX])
+            self.assertEqual(len(posted), 3)
+            self.assertEqual(posted[1][1]["content"], vless + "\n" + trojan + "\n")
+            self.assertEqual(posted[2][1]["content"], "原样\n")
+            self.assertTrue(all(url == backend + "/api/subs" for url, _ in posted))
+            for reason in ("模拟读取失败", "未识别", "超时", "拒绝写入"):
+                self.assertIn(reason, "\n".join(result["warnings"]))
+            self.assertEqual({s["step"] for s in stages}, {"read", "detect", "upload", "error"})
+            self.assertEqual(len(stages[-1]["warnings"]), 4)
+            self.assertFalse(result["interrupted"])
+
+        def test_backend_collection_without_inline_content(self):
+            """一份目录不可读时，另一份仍可独立筛选。名称中的斜线按单段编码。"""
+            panel = self.new_panel()
+            root = "https://" + sample_host + "/panel"
+            name = "示例/一"
+            calls = []
+            def reply(url, method="GET", payload=None, timeout=10):
+                calls.append((method, url))
+                if method == "POST":
+                    return 204, {}, b""
+                if url.endswith("/api/subs"):
+                    return 503, {}, b""
+                if url.endswith("/api/collections"):
+                    return 200, {}, json.dumps(dict(collections=[dict(name=name)])).encode()
+                return 200, {}, _b64(vless).encode()
+            selected = [dict(kind="组合", name=name)]
+            with patch(__name__ + ".backend_request", side_effect=reply), \
+                    patch(__name__ + ".measure", return_value=dict(status="ok", reason="", ms=12)), \
+                    redirect_stdout(StringIO()):
+                result = backend_pipeline(root, panel.args, threading.Event(), None, selected)
+            self.assertEqual(calls, [("GET", root + "/api/subs"), ("GET", root + "/api/collections"),
+                                     ("GET", root + "/download/collection/" + quote(name, safe="") + "?target=URI"),
+                                     ("POST", root + "/api/collections")])
+            self.assertIn("503", result["warnings"][0])
+            self.assertEqual(result["uploads"][0]["name"], name + BACKEND_SUFFIX)
+
+        def test_backend_selection_guard(self):
+            panel = self.new_panel()
+            url = "https://" + sample_host + "/demo"
+            original = dict(kind="组合", name="示例")
+            paired = dict(kind="组合", name="示例" + BACKEND_SUFFIX)
+            with patch(__name__ + ".backend_request") as network:
+                for choice in (None, [], [{}], [original, paired]):
+                    with self.assertRaises(ValueError):
+                        panel.request(dict(action="backend-pipeline", url=url, selected=choice))
+                network.assert_not_called()
+            with patch(__name__ + ".backend_json") as send:
+                backend_upload(url, original, vless, 3)
+                self.assertEqual(send.call_args.args[:2], (url + "/api/collections", "POST"))
+                self.assertEqual(send.call_args.args[2]["name"], paired["name"])
+                self.assertTrue(send.call_args.args[2]["replace"])
+
+        def test_backend_cancel_and_fatal_error(self):
+            panel = self.new_panel()
+            url = "https://" + sample_host + "/demo"
+            item = dict(kind="订阅", name="示例" + BACKEND_SUFFIX)
+            start = dict(action="backend-pipeline", url=url, selected=[item])
+            def cancel_during_read(*args):
+                panel.request(dict(action="backend-pipeline-cancel", id=panel.backend_job))
+                return vless
+            catalog = dict(subscriptions=[dict(item, is_filtered=True)], collections=[], warnings=[])
+            with patch(__name__ + ".backend_catalog", return_value=catalog), \
+                    patch(__name__ + ".backend_item_text", side_effect=cancel_during_read), \
+                    patch(__name__ + ".backend_upload") as write:
+                state = panel.request(start)
+                panel.backend_job_thread.join(3)
+                end = panel.request(dict(action="backend-pipeline-status", id=state["id"]))
+                self.assertTrue(end["result"]["interrupted"])
+                write.assert_not_called()
+            with patch(__name__ + ".backend_catalog", side_effect=RuntimeError("模拟任务异常")):
+                state = panel.request(start)
+                panel.backend_job_thread.join(3)
+                end = panel.request(dict(action="backend-pipeline-status", id=state["id"]))
+                self.assertEqual(end["phase"], "error")
+                self.assertIn("模拟任务异常", end["message"])
 
         def test_report_controls(self):
             nodes, stats = collect([trojan, hy2, ss, anytls], None)
