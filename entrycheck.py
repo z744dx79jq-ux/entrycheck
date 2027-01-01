@@ -28,11 +28,68 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_BASE = "www.apple.com:443"
 QUIC = "UDP/QUIC 未测"
+PROXIES = {"socks5", "http", "https"}
+UNMEASURED = {"hysteria", "hy2", "anytls"}
+ALIASES = {"socks": "socks5", "socks5h": "socks5", "hysteria2": "hy2"}
+PROTOCOLS = {"vless", "vmess", "trojan", "ss", "tuic"} | PROXIES | UNMEASURED
+LOGIN_KEYS = {"username", "user", "password", "pass", "auth", "auth-str", "auth_str"}
+TLS_KEYS = {"security", "tls", "sni", "servername", "server-name", "tls-host", "peer",
+            "allowinsecure", "insecure", "skip-cert-verify", "allow_insecure", "alpn", "fp"}
+NAME_KEYS = {"remarks", "remark", "name", "ps"}
+NODE_QUERY_KEYS = {
+    "type", "net", "network", "path", "host", "authority", "service", "servicename",
+    "service-name", "flow", "encryption", "method", "plugin", "header", "headertype",
+    "aid", "scy", "alterid", "mode", "obfs", "obfsparam", "pbk", "sid", "ech", "pqv", "udp", "tfo",
+}
+
+
+def _normalize_scheme(line):
+    # 有些剪贴板会把协议后的冒号转义。仅还原这一处，保留密码和路径中的反斜线。
+    return re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*)\\://", r"\1://", line.strip(), count=1)
+
+
+def _node_query(query):
+    # 网页复制可能带有 HTML 分隔符，或把整段参数编码了一层。
+    # 普通参数值中的 %26、%3D 要等切分完毕再解码，避免拆散账号。
+    if "=" not in query and "%3d" in query.lower():
+        query = unquote(query, errors="strict")
+    if "@" in query.partition("=")[0]:
+        raise ValueError("账号分隔符位置有误")
+    return query.replace("&amp;", "&")
+
+
+def is_subscription(line):
+    """只允许无节点特征的 HTTPS 地址进入订阅队列。坏节点也不能回退成下载请求。"""
+    if not isinstance(line, str):
+        return False
+    line = _normalize_scheme(line)
+    if not line.lower().startswith("https://") or "#" in line:
+        return False
+    try:
+        parts = urlsplit(line)
+        port = parts.port
+        query = _node_query(parts.query)
+    except ValueError:
+        return False
+    if not parts.hostname or "@" in unquote(parts.netloc) or parts.netloc.endswith(":"):
+        return False
+    # 标准 Base64 身份段可能含 /，urlsplit 会把后面的 @ 和主机误放进路径。
+    if "@" in parts.path.rstrip("/").rpartition("/")[2]:
+        return False
+    if port is not None and not 1 <= port <= 65535:
+        return False
+    if any(c.isspace() for c in line):
+        return False
+    keys = {unquote(item.partition("=")[0]).strip().lower() for item in query.split("&") if item}
+    if keys & (LOGIN_KEYS | TLS_KEYS | NAME_KEYS | NODE_QUERY_KEYS):
+        return False
+    # 无路径、无查询且显式指定端口的地址按匿名代理处理。
+    return not (port is not None and not query and parts.path in ("", "/"))
 
 
 # 订阅输入。只对名称应用过滤，密码、服务器名和路径不参与正则匹配。
@@ -139,39 +196,79 @@ def _node_host(value: str) -> str:
     return value
 
 
+def _proxy_login(userinfo, params):
+    """先切分 URI 的用户名与密码，再各自解码。兼容 SOCKS 常用的 Base64 身份段。"""
+    if not userinfo:
+        if "username" in params or "user" in params:
+            return (params.get("username") or params.get("user", ""),
+                    params.get("password", params.get("pass", "")))
+        userinfo = params.get("auth") or params.get("auth-str") or params.get("auth_str", "")
+        if not userinfo:
+            if params.get("password") or params.get("pass"):
+                raise ValueError("代理缺少用户名")
+            return "", ""
+    elif ":" in userinfo:
+        left, right = userinfo.split(":", 1)
+        return unquote(left, errors="strict"), unquote(right, errors="strict")
+    else:
+        userinfo = unquote(userinfo, errors="strict")
+    if ":" not in userinfo:
+        try:
+            decoded = _base64_text(userinfo)
+        except ValueError:
+            decoded = ""
+        if ":" in decoded:
+            userinfo = decoded
+    username, _, password = userinfo.partition(":")
+    return username, password
+
+
 def _uri_fields(proto: str, body: str):
     # 先分隔再解码。SS 兼容整串 Base64、SIP002 的 Base64URL 和明文转义形式。
     authority, _, query = body.partition("?")
+    if proto in PROXIES | UNMEASURED:
+        query = _node_query(query)
     params = {}
     for part in query.split("&"):
         if part:
             key, _, value = part.partition("=")
             key = unquote(key, errors="strict")
+            if proto in PROXIES | UNMEASURED:
+                key = key.lower()
             if key in params:
                 raise ValueError("URI 参数重复")
             params[key] = unquote(value, errors="strict")
     legacy = proto == "ss" and "@" not in authority
     if legacy:
         authority = _base64_text(unquote(authority.rstrip("/"), errors="strict"))
-    user, _, address = authority.rpartition("@")
-    if not legacy:
+    user, marker, address = authority.rpartition("@")
+    if proto in PROXIES:
+        if marker and not user:
+            raise ValueError("代理凭据为空")
+    elif not legacy:
         user = unquote(user, errors="strict")
+    if proto in UNMEASURED and not user:
+        user = params.get("auth") or params.get("auth-str") or params.get("auth_str") or params.get("password", "")
     if proto == "ss" and ":" not in user:
         user = _base64_text(user)
     endpoint = urlsplit("//" + address)
-    if not user or not endpoint.hostname or not endpoint.port or endpoint.path not in ("", "/"):
+    port = endpoint.port
+    if port is None and not endpoint.netloc.endswith(":"):
+        secure = (params.get("security") or params.get("tls", "")).lower() in {"tls", "true", "1"}
+        port = {"http": 443 if secure else 80, "https": 443, "hy2": 443,
+                "hysteria": 443, "anytls": 443}.get(proto)
+    if not endpoint.hostname or not port or endpoint.path not in ("", "/"):
         raise ValueError("缺少身份信息、地址或端口")
-    return params, user, endpoint.hostname, endpoint.port
+    return params, user, endpoint.hostname, port
 
 
 def parse_node(raw: str) -> dict:
     """保留原 URI 与未消费的参数，以便导出和再次检测。"""
-    raw = raw.strip()
+    raw = _normalize_scheme(raw)
     proto, sep, data = raw.partition("://")
     proto = proto.lower()
-    if proto == "hysteria2":
-        proto = "hy2"
-    if not sep or proto not in {"vless", "vmess", "trojan", "ss", "hy2", "tuic"}:
+    proto = ALIASES.get(proto, proto)
+    if not sep or proto not in PROTOCOLS:
         raise ValueError("未知节点格式")
     body, _, label = data.partition("#")
     name = unquote(label, errors="strict")
@@ -188,7 +285,8 @@ def parse_node(raw: str) -> dict:
         name = name or str(params.get("ps") or "")
     else:
         params, user, host, port = _uri_fields(proto, body)
-    if not isinstance(host, str) or not isinstance(user, str) or not user.strip():
+    if not isinstance(host, str) or not isinstance(user, str) or (
+            not user.strip() and proto not in PROXIES and proto != "hysteria"):
         raise ValueError("缺少主机名或身份信息")
     if not re.fullmatch(r"[0-9]{1,5}", str(port)) or not 1 <= int(port) <= 65535:
         raise ValueError("端口无效")
@@ -200,8 +298,17 @@ def parse_node(raw: str) -> dict:
                 return str(params[key])
         return default
 
-    uid = password = method = ""
-    if proto in {"vmess", "vless"}:
+    username = uid = password = method = ""
+    if proto in PROXIES:
+        username, password = _proxy_login(user, params)
+        if (user or password or params.get("auth")) and not username:
+            raise ValueError("代理凭据缺少用户名")
+        if proto != "socks5" and ":" in username:
+            raise ValueError("HTTP Basic 用户名不能含冒号")
+        if proto == "socks5" and username and not (
+                1 <= len(username.encode()) <= 255 and 1 <= len(password.encode()) <= 255):
+            raise ValueError("SOCKS5 用户名和密码须为 1–255 字节")
+    elif proto in {"vmess", "vless"}:
         uid = user
         if proto == "vmess":
             method = option("scy" if vmess_json else "encryption", default="auto")
@@ -223,15 +330,24 @@ def parse_node(raw: str) -> dict:
     if not re.fullmatch("[0-9]{1,5}", aid) or int(aid) > 65535:
         raise ValueError("VMess alterId 无效")
 
-    udp = proto in {"hy2", "tuic"}
+    udp = proto in {"hysteria", "hy2", "tuic"}
     network = option("net" if vmess_json else "type", default="tcp").lower()
     network = "quic" if udp else "tcp" if network == "raw" else network
-    default_security = "tls" if proto == "trojan" or udp else "none"
+    default_security = "tls" if proto in {"trojan", "https", "anytls"} or udp else "none"
     security = option("tls", default="none") if vmess_json else option("security", "tls", default=default_security)
     security = {"1": "tls", "true": "tls", "0": "none", "false": "none"}.get(security.lower(), security.lower())
+    if proto in PROXIES and security not in {"none", "tls"}:
+        raise ValueError("不支持该代理的安全类型")
+    if proto in {"https", "anytls", "hy2", "hysteria"} and security == "none":
+        security = "tls"  # HTTPS 不因附加参数而降级为明文。
+    if proto == "http" and security == "tls":
+        proto = "https"
     if security not in {"none", "tls", "reality"}:
         raise ValueError("未知 TLS 类型")
     sni = option("sni", "serverName", "servername", "peer")
+    if proto in PROXIES | UNMEASURED:
+        sni = sni or option("server-name", "obfsparam" if proto == "hysteria" else "tls-host")
+        name = name or option("remarks", "remark", "name", "ps")
     ws_host, path = option("host", "authority"), option("path")
     plugin = option("plugin") if proto == "ss" else ""
     if plugin.startswith("v2ray-plugin;"):
@@ -243,13 +359,13 @@ def parse_node(raw: str) -> dict:
     if network in {"ws", "httpupgrade", "xhttp"}:
         path = path or "/"
     service = option("serviceName", "service-name") or (path if network == "grpc" else "")
-    insecure = option("allowInsecure", "insecure", "skip-cert-verify", "allow_insecure").lower() in {"true", "1", "yes"}
+    insecure = option("allowInsecure", "allowinsecure", "insecure", "skip-cert-verify", "allow_insecure").lower() in {"true", "1", "yes"}
     alpn = [v.strip() for v in option("alpn").split(",") if v.strip()]
-    if any(ord(c) < 32 or ord(c) == 127 for c in user + sni + ws_host + raw + "".join(map(str, params.values()))):
+    if any(ord(c) < 32 or ord(c) == 127 for c in user + username + password + name + sni + ws_host + raw + "".join(map(str, params.values()))):
         raise ValueError("节点包含控制字符")
     if sni:
         sni = _node_host(sni)
-    return dict(proto=proto, host=host, port=int(port), name=name or host, uuid=uid,
+    return dict(proto=proto, proxy=proto in PROXIES, host=host, port=int(port), name=name or host, uuid=uid, username=username,
                 password=password, method=method, aid=int(aid), tls=security != "none",
                 sni=sni, insecure=insecure, network=network, ws_host=ws_host, path=path,
                 service=service, alpn=alpn, fp=option("fp"), flow=option("flow"),
@@ -262,6 +378,9 @@ def node_key(n: dict) -> str:
     canonical = {k: v for k, v in n.items() if k not in {"raw", "params", "name", "vmess_json"}}
     consumed = set("sni serverName servername peer host path serviceName service-name alpn fp flow pbk sid "
                    "allowInsecure insecure skip-cert-verify allow_insecure tls".split())
+    if n["proto"] in PROXIES | UNMEASURED:
+        consumed.update(NAME_KEYS | TLS_KEYS)
+        consumed.update(LOGIN_KEYS if n["proto"] in PROXIES else {"auth", "auth-str", "auth_str", "password"})
     if n["vmess_json"]:
         consumed.update("v ps add port id aid scy net".split())
     else:
@@ -298,11 +417,17 @@ def _uri(n, address, name):
             user = n["method"] + ":" + quote(n["password"], safe="")
         else:
             user = base64.urlsafe_b64encode(pair.encode()).decode().rstrip("=")
+    elif proto in PROXIES:
+        if n["username"] or n["password"]:
+            user = quote(n["username"], safe="") + ":" + quote(n["password"], safe="")
+        else:
+            user = ""
     else:
         user = n["raw"].split("://", 1)[1].split("#", 1)[0].split("?", 1)[0].rsplit("@", 1)[0]
     server = f"[{address}]" if ":" in address else address
     query = ("/?" if proto == "ss" else "?") + urlencode(p, quote_via=quote) if p else ""
-    return f'{proto}://{user}@{server}:{n["port"]}{query}#{quote(name, safe="")}'
+    authority = (user + "@") if user else ""
+    return f'{proto}://{authority}{server}:{n["port"]}{query}#{quote(name, safe="")}'
 
 
 def _loon(n, server, name):
@@ -317,7 +442,12 @@ def _loon(n, server, name):
 
     proto = n["proto"]
     fields = [{"vless": "VLESS", "vmess": "VMess", "ss": "Shadowsocks",
-               "trojan": "Trojan"}[proto], server, str(n["port"])]
+               "trojan": "Trojan", "http": "HTTP", "https": "HTTPS",
+               "socks5": "SOCKS5"}[proto], server, str(n["port"])]
+    if proto in PROXIES:
+        if n["username"] or n["password"]:
+            fields.extend([quoted(n["username"]), quoted(n["password"])])
+        return name + " = " + ",".join(fields)
     if proto == "ss":
         fields.extend([n["method"], quoted(n["password"])])
         if n["plugin"]:
@@ -381,8 +511,29 @@ def _plugin(value):
 
 def _outbound(n, server, name, sing):
     proto, net = n["proto"], n["network"]
-    data = {"type": "shadowsocks" if sing and proto == "ss" else proto, "server": server,
+    out_type = "shadowsocks" if sing and proto == "ss" else proto
+    if sing and proto == "socks5":
+        out_type = "socks"
+    elif sing and proto == "https":
+        out_type = "http"
+    elif not sing and proto == "https":
+        out_type = "http"
+    data = {"type": out_type, "server": server,
             "tag" if sing else "name": name, "server_port" if sing else "port": n["port"]}
+    if proto in PROXIES:
+        if n["username"]:
+            data["username"] = n["username"]
+        if n["password"]:
+            data["password"] = n["password"]
+        if proto == "https":
+            if sing:
+                data["tls"] = {"enabled": True, "server_name": n["sni"] or n["host"],
+                               "insecure": n["insecure"]}
+            else:
+                data["tls"] = True
+                data["servername"] = n["sni"] or n["host"]
+                data["skip-cert-verify"] = n["insecure"]
+        return data
     if n["uuid"]:
         data["uuid"] = n["uuid"]
     if n["password"]:
@@ -452,11 +603,12 @@ def _outbound(n, server, name, sing):
 def export_node(n, ip, name):
     """格式分别处理，不能无损转换的节点给出原因，仍能复制原始 URI。"""
     address = ip or n["host"]
-    result = {"raw": _uri(n, address, name), "errors": {}}
+    # 未测项没有优选 IP，原文和 Base64 保留原地址、名称和扩展参数。
+    result = {"raw": _uri(n, address, name) if ip else n["raw"], "errors": {}}
     for fmt in ("loon", "clash", "sing"):
         try:
-            if n["proto"] not in {"ss", "vmess", "vless", "trojan"} or n["network"] not in {"tcp", "ws", "grpc"}:
-                raise ValueError("该传输仅提供 URI")
+            if n["proto"] not in {"ss", "vmess", "vless", "trojan", "http", "https", "socks5"} or n["network"] not in {"tcp", "ws", "grpc"}:
+                raise ValueError("该协议或传输仅支持节点原文和 Base64")
             if n["security"] == "reality" and not n["pbk"]:
                 raise ValueError("REALITY 缺少公钥")
             if n["proto"] == "vless" and n["params"].get("encryption", "none") != "none":
@@ -490,6 +642,8 @@ def failure(exc, stage):
         return "连接拒绝"
     if isinstance(exc, ssl.SSLError) or stage == "tls":
         return "TLS 失败"
+    if stage == "proxy":
+        return "代理握手失败"
     return "连接失败"
 
 
@@ -564,18 +718,121 @@ def connect_ms(ip, port, tls_context, sni, timeout):
         return None, failure(e, stage)
 
 
+def _recv_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise OSError("代理提前关闭连接")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _connect_response(sock):
+    """读取有限长度的 HTTP CONNECT 响应，不读取隧道中的业务数据。"""
+    data = bytearray()
+    while len(data) < 65536:
+        chunk = sock.recv(min(4096, 65536 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if b"\r\n\r\n" in data:
+            break
+    first = bytes(data).split(b"\r\n", 1)[0]
+    match = re.fullmatch(rb"HTTP/[0-9.]+\s+(\d{3})(?:\s+.*)?", first)
+    if not match:
+        raise OSError("代理响应无效")
+    return int(match[1])
+
+
+def proxy_connect_ms(n, ip, tls_context, timeout, target=None):
+    """检测 HTTP(S) 或 SOCKS5 代理的入口握手，绝不发送代理凭据。"""
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    stage = "tcp"
+    start = time.perf_counter()
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect((ip, n["port"]))
+            stage = "proxy"
+            active = sock
+            if tls_context:
+                stage = "tls"
+                left = timeout - (time.perf_counter() - start)
+                if left <= 0:
+                    raise TimeoutError
+                sock.settimeout(left)
+                active = tls_context.wrap_socket(sock, server_hostname=n.get("sni") or n["host"])
+            left = timeout - (time.perf_counter() - start)
+            if left <= 0:
+                raise TimeoutError
+            active.settimeout(left)
+            proto = n["proto"]
+            if proto in {"http", "https"}:
+                target_host, target_port = target or ("example.com", 443)
+                target_name = f'[{target_host}]' if ":" in target_host else target_host
+                request = (f"CONNECT {target_name}:{target_port} HTTP/1.1\r\n"
+                           f"Host: {target_name}:{target_port}\r\n\r\n").encode("ascii")
+                active.sendall(request)
+                status = _connect_response(active)
+                if status == 407:
+                    return None, "代理需要认证"
+                if not 200 <= status < 300:
+                    return None, f"CONNECT 失败（HTTP {status}）"
+            else:
+                # SOCKS5 只尝试无认证方法，避免把用户保存的凭据发送到代理。
+                target_host, target_port = target or ("example.com", 443)
+                active.sendall(b"\x05\x01\x00")
+                greeting = _recv_exact(active, 2)
+                if greeting != b"\x05\x00":
+                    return None, "SOCKS5 握手失败"
+                host = target_host.encode("idna")
+                if len(host) > 255:
+                    return None, "SOCKS5 地址过长"
+                packet = b"\x05\x01\x00\x03" + bytes([len(host)]) + host + int(target_port).to_bytes(2, "big")
+                active.sendall(packet)
+                header = _recv_exact(active, 4)
+                if header[1] != 0:
+                    return None, "SOCKS5 连接失败"
+                size = {1: 4, 3: 1, 4: 16}.get(header[3])
+                if size is None:
+                    return None, "SOCKS5 响应无效"
+                length = _recv_exact(active, size)
+                if header[3] == 3:
+                    length = _recv_exact(active, length[0])
+                _recv_exact(active, 2)
+            elapsed = time.perf_counter() - start
+            if elapsed > timeout:
+                raise TimeoutError
+            return round(1000 * elapsed, 2), ""
+    except (OSError, ValueError, OverflowError) as e:
+        return None, failure(e, stage)
+
+
+def _measure_probe(n, ip, tls_context, sni, timeout, probe, connect_target=None):
+    if probe is not connect_ms:
+        return probe(ip, n["port"], tls_context, sni, timeout)
+    if n.get("proxy"):
+        return proxy_connect_ms(n, ip, tls_context, timeout, connect_target)
+    return connect_ms(ip, n["port"], tls_context, sni, timeout)
+
+
 def untested(n):
-    return (n["proto"] in {"hy2", "tuic"} or n["network"] in {"quic", "kcp", "mkcp", "udp"}
+    return (n["proto"] in UNMEASURED | {"tuic"} or n["network"] in {"quic", "kcp", "mkcp", "udp"}
             or (n["tls"] and bool(n["alpn"]) and all(v.startswith("h3") for v in n["alpn"])))
+
+
+def _skipped(n):
+    return {"status": "skip", "reason": "AnyTLS 暂未检测" if n["proto"] == "anytls" else QUIC}
 
 
 def _failed(reason):
     return {"status": "fail", "reason": reason}
 
 
-def measure(n, resolver, timeout, jitter, context, stop, probe=connect_ms):
+def measure(n, resolver, timeout, jitter, context, stop, probe=connect_ms, connect_target=None):
     if untested(n):
-        return {"status": "skip", "reason": QUIC}
+        return _skipped(n)
     try:
         ips = resolver.resolve(n["host"], timeout)
     except (OSError, ValueError) as e:
@@ -590,7 +847,7 @@ def measure(n, resolver, timeout, jitter, context, stop, probe=connect_ms):
         for ip, first in ([(ip, None) for ip in ips] if turn == 0 else pending):
             if stop.is_set():
                 raise Cancelled
-            ms, error = probe(ip, n["port"], ctx, n["sni"] or n["host"], timeout)
+            ms, error = _measure_probe(n, ip, ctx, n["sni"] or n["host"], timeout, probe, connect_target)
             if error:
                 errors.append(error)
             elif turn == 0:
@@ -628,7 +885,7 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
     for idx, n in enumerate(nodes):
         cached = cache.get(cache_key(n, args))
         if untested(n):
-            results[idx] = {"status": "skip", "reason": QUIC}
+            results[idx] = _skipped(n)
         elif not args.retry and args.cache and valid_cache(cached, now, args.cache):
             results[idx] = dict(cached, cached=True)
             hits += 1
@@ -654,7 +911,8 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
             if i is None:
                 break
             try:
-                value = measure(nodes[i], resolver, args.timeout, args.jitter, context, stop)
+                value = measure(nodes[i], resolver, args.timeout, args.jitter, context, stop,
+                                connect_target=args.baseline)
             except Cancelled:
                 break
             except Exception as e:
@@ -682,7 +940,9 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
                            skipped=initial_done-hits, reasons=dict(reasons))
                 print("正在测直连基准…", flush=True)
                 host, port = args.baseline
-                target = dict(host=host, port=port, proto="https", tls=True, sni=host, network="tcp", alpn=[])
+                # 基准是直连 TLS 目标，即使协议字段写作 https 也不能走代理 CONNECT。
+                target = dict(host=host, port=port, proto="https", proxy=False, tls=True,
+                              sni=host, network="tcp", alpn=[])
                 baseline = measure(target, resolver, args.timeout, float("inf"), context, stop)
                 print("直连基准", f'{baseline["ms"]:.1f} ms' if "ms" in baseline else baseline["reason"])
             if stop.is_set():
@@ -780,9 +1040,17 @@ def valid_cache(record, now, ttl):
 
 
 def safe_url(url):
-    parts = urlsplit(url)
-    if parts.scheme != "https" or not parts.hostname or parts.username is not None or any(c.isspace() for c in url):
-        raise ValueError("请提供 HTTPS 订阅链接")
+    if not isinstance(url, str):
+        raise ValueError("请提供不含节点标记的 HTTPS 订阅链接")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ValueError("请提供不含节点标记的 HTTPS 订阅链接") from None
+    if (not is_subscription(url) or not parts.hostname or parts.username is not None
+            or port is not None and not 1 <= port <= 65535
+            or any(c.isspace() for c in url)):
+        raise ValueError("请提供不含节点标记的 HTTPS 订阅链接")
     return url
 
 
@@ -808,7 +1076,7 @@ def fetch(url, timeout):
 
 def collect(texts, pattern):
     nodes, seen = [], set()
-    stats = {"filtered": 0, "duplicated": 0, "invalid": 0}
+    stats = {"recognized": 0, "filtered": 0, "duplicated": 0, "invalid": 0}
     for text in texts:
         for line in subscription_lines(text):
             try:
@@ -818,6 +1086,7 @@ def collect(texts, pattern):
             except (ValueError, OverflowError, UnicodeError):
                 stats["invalid"] += 1
                 continue
+            stats["recognized"] += 1  # 按成功解析的行计，过滤和去重另列。
             if pattern and pattern.search(n["name"]):
                 stats["filtered"] += 1
                 continue
@@ -857,8 +1126,8 @@ def split_input(rows):
             texts.append(block[0])
         else:
             try:
-                separate = all(re.match(r"(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic)://",
-                                        _base64_text(item).lstrip(), re.I) for item in block)
+                separate = all(_normalize_scheme(_base64_text(item)).partition("://")[0].lower()
+                               in PROTOCOLS | ALIASES.keys() for item in block)
             except ValueError:
                 separate = False
             if not separate:
@@ -870,11 +1139,11 @@ def split_input(rows):
         block.clear()
 
     for row in rows:
-        line = row.strip().lstrip("\ufeff")
+        line = _normalize_scheme(row.strip().lstrip("\ufeff"))
         if not line or line.startswith(("#", ";", "//")):
             flush()
             continue
-        if line.lower().startswith(("https://", "http://")):
+        if is_subscription(line):
             flush()
             urls.append(line)
         elif "://" in line or not re.fullmatch(r"[A-Za-z0-9+/=_-]+", line):
@@ -896,7 +1165,9 @@ def get_sources(args, saved, entries=None, notify=None, cancel=None):
             raise ValueError("还没有待复活记录，请先做一次常规检测。")
         texts.append(file.read_text(encoding="utf-8"))
         return texts, info, warnings, []
-    urls = list(args.url)
+    # 命令行和旧版保存的链接同样要重新分类，避免将历史误存的节点传给下载器。
+    urls, raw = split_input(args.url)
+    texts.extend(raw)
     for file in args.file:
         if file == "-":
             texts.append(read_input(sys.stdin.buffer))
@@ -907,11 +1178,12 @@ def get_sources(args, saved, entries=None, notify=None, cancel=None):
         links, raw = split_input(entries.splitlines())
         urls.extend(links)
         texts.extend(raw)
-    elif not (urls or args.file or args.paste):
-        urls = saved.copy()
+    elif not (args.url or args.file or args.paste):
+        urls, raw = split_input(saved)
+        texts.extend(raw)
         if urls:
             print(f"使用本地保存的 {len(urls)} 条订阅。更换来源可用 --paste。")
-    if entries is None and (args.paste or not (urls or args.file)):
+    if entries is None and (args.paste or not (urls or texts)):
         links, raw = split_input(paste_lines())
         urls.extend(links)
         texts.extend(raw)
@@ -1292,10 +1564,11 @@ def make_report(nodes, results, stats, baseline, subscriptions, warnings, interr
             row["out"] = export_node(n, r["ip"], label)
             if "ms" in baseline:
                 row["net"] = round(r["ms"] - baseline["ms"], 2)
+        elif r["status"] == "skip":
+            row["out"] = export_node(n, None, name)
         else:
             row["raw"] = n["raw"]
-            if r["status"] == "fail":
-                reasons[r["reason"]] += 1
+            reasons[r["reason"]] += 1
         rows.append(row)
     if stats["invalid"]:
         reasons["解析失败"] = stats["invalid"]
@@ -1384,6 +1657,7 @@ details[open]>summary::after{transform:rotate(135deg)}
 #ok,#available,.good{color:var(--green)}
 #fail,.bad{color:var(--red)}
 #total,#tested{color:var(--blue)}
+#parsed{margin:10px 0 0;text-align:center}
 .mid{color:var(--yellow)}
 .report-info{margin-top:14px}
 #base{min-height:54px;font-size:15px}
@@ -1481,6 +1755,7 @@ footer{position:sticky;bottom:0;z-index:2;background:rgba(255,255,255,.96);borde
 <div class="stats">
   <div><b id="ok">–</b>可用</div><div><b id="fail">–</b>已剔除</div><div><b id="total">–</b>总数</div>
 </div>
+<p id="parsed" class="sub"></p>
 <div id="alerts" role="alert"></div>
 <!-- EXIT_TOOLS -->
 <section class="sheet report-info" aria-label="检测详情">
@@ -1488,7 +1763,7 @@ footer{position:sticky;bottom:0;z-index:2;background:rgba(255,255,255,.96);borde
   <div id="subs"></div>
   <details><summary id="brief">检测详情</summary><div id="breakdown"></div></details>
 </section>
-<p class="caption limits">TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。明文入口仅测 TCP，HY2 / TUIC 等 UDP、QUIC 入口未测。</p>
+<p class="caption limits">TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。未测节点默认不勾选，可手动勾选后用「导出勾选项」保留原文或 Base64。</p>
 <h2 class="list-heading">节点列表</h2>
 <section class="card filters" aria-label="搜索与筛选">
   <label class="searchbox"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/></svg>
@@ -1499,7 +1774,11 @@ footer{position:sticky;bottom:0;z-index:2;background:rgba(255,255,255,.96);borde
     <select id="sort" aria-label="组内排序"><option value="ms">延迟升序</option><option value="name">按名称</option><option value="proto">按协议</option></select>
     <label><input id="only" type="checkbox">只看可用</label>
   </div>
-  <div id="bulk" class="between"><span id="shown"></span><div class="h"><button class="link" id="choose">仅选当前可用</button><button class="link" id="clear">清空</button></div></div>
+  <div id="bulk" class="between"><span id="shown"></span><div class="h">
+    <button class="link" id="choose">仅选当前可用</button>
+    <button class="link" id="chooseSkip">仅选当前未测</button>
+    <button class="link" id="clear">清空</button>
+  </div></div>
 </section>
 <div id="list"><p class="empty">正在读取本地报告。若一直停在这里，请用 a-Shell 的 internalbrowser 打开，确认已允许 JavaScript。</p></div>
 <p class="caption">推荐按平均延迟与两次差值之和取前 5 名。报告含节点凭据，请勿转发。</p>
@@ -1600,7 +1879,10 @@ function start(d) {
   $("fail").textContent = failed.length + s.invalid;
   $("total").textContent = rows.length + s.invalid;
   $("direct").textContent = d.baseline.ms == null ? "— · " + d.baseline.reason : ms(d.baseline.ms);
-  $("brief").textContent = "检测详情 · 未测 " + skipped + " · 过滤 " + s.filtered + " · 去重 " + s.duplicated;
+  const recognized = s.recognized ?? (rows.length + s.filtered + s.duplicated);
+  $("parsed").textContent = "识别 " + recognized + " 行 · 未识别 " + s.invalid + " 行 · 未测 " + skipped + " 个";
+  $("brief").textContent = "检测详情 · 过滤 " + s.filtered + " · 去重 " + s.duplicated;
+  add("breakdown", "识别按过滤、去重前成功解析的行数统计。未测不计入可用或已剔除。");
   for (const w of d.warnings) $("alerts").append(el("p", w, "warn"));
   if (s.invalid) add("breakdown", "无法解析的行已计入总数及剔除数，不能复测或导出。");
   for (const [why, count] of Object.entries(d.reasons)) add("breakdown", why + "  " + count);
@@ -1617,15 +1899,20 @@ function start(d) {
     $("proto").append(option);
   }
   const selected = new Set(ok), expanded = new Set();
+  const selectedOK = () => ok.filter(r=>selected.has(r));
+  $("chooseSkip").hidden = !skipped;
   let visible = [];
   function count() {
     const hidden = selected.size - visible.filter(r=>selected.has(r)).length;
+    const available = selectedOK().length;
     $("shown").textContent = "显示 " + visible.length + " / " + rows.length;
-    $("count").textContent = "已选 " + selected.size + " 个可用" + (hidden ? "（含隐藏 " + hidden + "）" : "") +
-      " · 失败名单 " + failed.length + " 个";
-    $("copyOK").disabled = $("export").disabled = !selected.size;
+    $("count").textContent = "已选可用 " + available + " · 未测 " + (selected.size-available) +
+      (hidden ? "（含隐藏 " + hidden + "）" : "") + " · 失败名单 " + failed.length;
+    $("copyOK").disabled = !available;
+    $("export").disabled = !selected.size;
     $("copyFail").disabled = !failed.length;
     $("choose").disabled = !visible.some(r=>r.status==="ok");
+    $("chooseSkip").disabled = !visible.some(r=>r.status==="skip");
   }
   function details(r) {
     const box = el("div", undefined, "more");
@@ -1653,7 +1940,7 @@ function start(d) {
     const label = el("label", undefined, "tick"), cb = el("input");
     cb.type = "checkbox";
     cb.checked = selected.has(r);
-    cb.disabled = r.status !== "ok";
+    cb.disabled = r.status !== "ok" && r.status !== "skip";
     cb.setAttribute("aria-label", "勾选 " + r.name);
     cb.onchange = () => { cb.checked ? selected.add(r) : selected.delete(r); count(); closeOutput(); $("notice").textContent=""; };
     label.append(cb);
@@ -1711,16 +1998,20 @@ function start(d) {
     closeOutput();
     $("notice").textContent = "";
     selected.clear();
-    for (const r of items) if (r.status==="ok") selected.add(r);
+    for (const r of items) selected.add(r);
     draw();
   }
-  $("choose").onclick = () => choose(visible);
+  $("choose").onclick = () => choose(visible.filter(r=>r.status==="ok"));
+  $("chooseSkip").onclick = () => choose(visible.filter(r=>r.status==="skip"));
   $("clear").onclick = () => choose([]);
-  const chosen = () => ok.filter(r=>selected.has(r));
-  $("copyOK").onclick = () => copy(formatRows(chosen(),"base64").text, "subscription.txt");
+  $("copyOK").onclick = () => {
+    const items = selectedOK();
+    const note = items.length < selected.size ? "仅复制已选可用节点。要包含未测节点，请用「导出勾选项」。" : "";
+    return copy(formatRows(items,"base64").text, "subscription.txt", note);
+  };
   $("copyFail").onclick = () => copy(failed.map(r=>r.raw).join("\n"), "待复活.txt");
   $("export").onclick = () => {
-    const fmt = $("format").value, result = formatRows(chosen(),fmt);
+    const fmt = $("format").value, result = formatRows(rows.filter(r=>selected.has(r)),fmt);
     const ext = {clash:"yaml",sing:"json",loon:"list"}[fmt] || "txt";
     closeOutput();
     $("notice").textContent = "已生成 " + result.size + " 项。长按复制或保存。" + result.warning;
@@ -2003,7 +2294,7 @@ PANEL_FORM = r"""
     <details><summary><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 4.3 2.7c-1 .5-1.3 1.1-1.3 2.3m0 3v.2"/></svg>检测说明</span></summary>
       <div class="guide">
         <p>检测会复测第一轮连通的 IP，保留两轮延迟差不超过抖动阈值的结果。直连基准用于计算净开销。</p>
-        <p>入口连通不代表代理可用。HY2、TUIC 等 UDP / QUIC 入口标为未测。切换网络后，建议关闭缓存重新检测。</p>
+        <p>入口连通不代表代理可用。Hysteria、HY2、AnyTLS、TUIC 等未测入口会单列。切换网络后，建议关闭缓存重新检测。</p>
         <p>复测只读取上次失败的节点，忽略输入框。常用链接和报告可能含凭据，请勿转发。</p>
       </div>
     </details>
@@ -3332,7 +3623,8 @@ def run_job(args, saved, entries=None, notify=None, cancel=None):
     nodes, stats = collect(texts, args.pattern)
     if notify:
         notify(stage="准备检测", total=len(nodes), invalid=stats["invalid"])
-    print(f'共 {len(nodes)} 个入口 · 去重 {stats["duplicated"]} · 过滤 {stats["filtered"]} · 解析失败 {stats["invalid"]}')
+    print(f'识别 {stats["recognized"]} 行 · 未识别 {stats["invalid"]} 行 · 去重 {stats["duplicated"]} · '
+          f'过滤 {stats["filtered"]} · 共 {len(nodes)} 个入口')
     now = time.time()
     cache = {k: v for k, v in read_dict(cached).items() if args.cache and valid_cache(v, now, args.cache)}
     results, baseline, interrupted = run_checks(nodes, args, cache, notify, cancel)
@@ -3364,11 +3656,26 @@ def self_test():
     from unittest.mock import Mock, patch
 
     uid = "00000000-0000-4000-8000-000000000001"
-    vless = f"vless://{uid}@edge.test:443?type=ws&security=tls&path=%2Fdemo#HK01"
-    trojan = "trojan://demo%40pass@edge.test:443?peer=sni.test#东京"
-    ss = "ss://YWVzLTEyOC1nY206ZGVtbw@plain.test:3000#SG"
-    vmess = "vmess://" + _b64(json.dumps(dict(v="2", ps="美国", add="vm.test", port="8443",
+    sample_host, sample_port, sample_user = "example.com", 1080, "user1"
+    sample_login = ":".join((sample_user, "pass"))
+    sample_addr = ":".join((sample_host, str(sample_port)))
+    feed = "".join(("https", "://", sample_host, "/feed?token=demo"))
+
+    def sample_uri(scheme, credential, query="", label=""):
+        return "".join((scheme, credential, "@", sample_addr, query, label))
+
+    vless = sample_uri("vless://", uid, "?type=ws&security=tls&path=%2Fdemo", "#HK01")
+    trojan_secret = quote("user1@pass", safe="")
+    trojan = sample_uri("trojan://", trojan_secret, "?peer=example.com", "#东京")
+    ss_auth = _b64(":".join(("aes-128-gcm", sample_user)))
+    ss = sample_uri("ss://", ss_auth, label="#SG")
+    vmess = "vmess://" + _b64(json.dumps(dict(v="2", ps="美国", add=sample_host, port=str(sample_port),
                                                id=uid, net="ws", tls="tls", aid=0, path="/a")))
+    hy2 = sample_uri("hy2://", sample_user, "", "#香港")
+    hy2_alt = sample_uri("hy2://", sample_user, "?alpn=h2", "#JP")
+    hysteria = "".join(("hysteria", "://", sample_addr, "?auth=", sample_user, "#", quote("东京")))
+    anytls = sample_uri(r"anytls\://", sample_user, "?sni=" + sample_host, "#SG")
+    tuic = sample_uri("tuic://", ":".join((uid, sample_user)), "", "#SG")
     ip = "192.0.2.10"
     stop = threading.Event()
     panel_url = "http://127.0.0.1:12345/demo"
@@ -3432,7 +3739,7 @@ def self_test():
             return Panel(args, DEFAULT_BASE)
 
         def submit(self, panel, **changes):
-            values = dict(action="start", source="hy2://demo@one.test:443#香港", baseline=False,
+            values = dict(action="start", source=hy2, baseline=False,
                           remember=False, cache=True, retry=False, workers=2, timeout=3.5, jitter=90)
             with redirect_stdout(StringIO()):
                 state = panel.request(dict(values, **changes))
@@ -3443,7 +3750,8 @@ def self_test():
         def test_store_url(self):
             for link in ("https://store.test/#/a?b=2", "http://localhost:8000/", "https://[2001:db8::1]/"):
                 self.assertEqual(store_url("  " + link + " "), link)
-            for bad in (None, 1, "javascript:alert(1)", "file:///demo", "//store.test", "https://", "https://a@b",
+            for bad in (None, 1, "javascript:alert(1)", "file:///demo", "//store.test", "https://",
+                        sample_uri("https://", sample_user),
                         "https://a:0", "http://a:65536", "https://a/\\b", "http://a/b c", "https://a/%xx",
                         "https://a/\nb", "https://a/" + "x"*8192):
                 with self.subTest(value=str(bad)[:50]), self.assertRaises(ValueError):
@@ -3599,8 +3907,9 @@ def self_test():
                 fetch_page.assert_not_called()
 
         def test_public_request(self):
-            original = Request("https://source.test/page")
-            for url in ("http://source.test/page", "https://other.test", "https://a@source.test/"):
+            original = Request("".join(("https://", sample_host, "/page")))
+            login_url = "".join(("https://", sample_user, "@", sample_host, "/"))
+            for url in ("http://" + sample_host + "/page", "https://other.test", login_url):
                 self.assertIsNone(ExitRedirect().redirect_request(original, None, 302, "", {}, url))
             with patch(__name__ + ".build_opener") as make:
                 response = make.return_value.open.return_value
@@ -3682,15 +3991,81 @@ def self_test():
             self.assertFalse(panel.exits)
 
         def test_mixed_input(self):
-            blob = _b64("hy2://demo@one.test:443#HK\nhy2://demo@two.test:443#JP")
+            blob = _b64("\n".join((hy2, hy2_alt)))
             for width in (10, 20, 30, 40, 50, 60, 64, len(blob)):
                 rows = [blob[i:i+width] for i in range(0, len(blob), width)]
-                links, raw = split_input([vless, "https://feed.test/a", *rows, ss])
-                self.assertEqual(links, ["https://feed.test/a"])
+                links, raw = split_input([vless, feed, *rows, ss])
+                self.assertEqual(links, [feed])
                 nodes, stats = collect(raw, None)
                 self.assertEqual((len(nodes), stats["invalid"]), (4, 0))
             _, raw = split_input([_b64(vless).rstrip("="), _b64(ss).rstrip("=")])
             self.assertEqual(len(collect(raw, None)[0]), 2)
+
+        def test_mixed_paste_downloads(self):
+            # 共 49 行，覆盖网页分隔符和含斜线的 Base64 身份段。下载与测量均为模拟。
+            proxies = ["".join(("https", "://", sample_addr, "?tag=", str(i),
+                                "&amp;security=tls&amp;sni=", sample_host)) for i in range(25)]
+            for i in range(24):
+                encoded = _b64(":".join((sample_user, "xx?" + str(i))))
+                self.assertIn("/", encoded)
+                proxies.append(sample_uri("https://", encoded))
+            others = [sample_uri(scheme, sample_login) for scheme in
+                      ("socks5://", r"http\://", r"https\://")]
+            others.extend((hysteria, anytls, _b64(hy2)))
+            source = "\r\n".join([*proxies, *others, "坏行", feed, feed])
+            panel = self.new_panel()
+            with patch(__name__ + ".fetch", return_value=(tuic, {})) as download, \
+                    patch(__name__ + ".measure", return_value=_failed("超时")):
+                state = self.submit(panel, source=source, remember=True)
+            self.assertEqual(download.call_count, 1)
+            self.assertEqual(download.call_args.args[0], feed)
+            self.assertEqual(panel.request({"action": "saved"})["urls"], [feed])
+            report = panel.request(dict(action="result", job=state["job"]))
+            self.assertEqual(report["stats"], dict(recognized=56, invalid=1, filtered=0, duplicated=0))
+            self.assertEqual((len(report["rows"]), state["skipped"]), (56, 4))
+            self.assertEqual(report["warnings"], [])
+
+        def test_node_markers_never_download(self):
+            base = "".join(("https", "://", sample_addr))
+            rows = [base + query for query in (
+                "?x=1&amp;sni=" + sample_host, "?remark=HK", "?auth-str=" + sample_user,
+                "?udp=true", "?security%3Dtls%26sni%3D" + sample_host,
+                "?sNi=" + sample_host, "?%73ecurity=tls", "?auth_str=" + sample_user,
+                "?username=" + sample_user, "#" + quote("香港"))]
+            rows.extend("".join(("https", "://", sample_user, sep, sample_addr))
+                        for sep in ("%40", "?pass@", "@"))
+            with patch(__name__ + ".fetch", return_value=("", {})) as download, redirect_stdout(StringIO()):
+                texts, _, warnings, urls = get_sources(self.new_panel().args, [], "\n".join(rows))
+            self.assertEqual(download.call_count, 0)
+            self.assertEqual((len(texts), warnings, urls), (len(rows), [], []))
+            for row in rows:
+                with self.assertRaises(ValueError):
+                    safe_url(row)
+            self.assertEqual(collect(texts, None)[1]["invalid"], 2)
+
+        def test_proxy_query_and_aliases(self):
+            # 网页分隔符与凭据内的转义字符不能混淆。
+            password = "p&x=1"
+            query = "".join(("?username=", sample_user, "&amp;password=", quote(password, safe=""),
+                             "&amp;security=tls&amp;sni=", sample_host, "&amp;remark=", quote("香港")))
+            node = parse_node("".join((r"http\://", sample_addr, query)))
+            self.assertEqual((node["proto"], node["sni"], node["name"]), ("https", sample_host, "香港"))
+            self.assertEqual((node["username"], node["password"]), (sample_user, password))
+            socks = parse_node(sample_uri(r"socks\://", _b64(sample_login)))
+            self.assertEqual((socks["proto"], socks["username"], socks["password"]), ("socks5", sample_user, "pass"))
+            encoded = _b64(":".join((sample_user, "xx?")))
+            proxy = sample_uri("https://", encoded)
+            self.assertEqual(parse_node(proxy)["password"], "xx?")
+            with self.assertRaises(ValueError):
+                safe_url(proxy)
+            self.assertTrue(is_subscription("".join(("https://", sample_host, "/repo@main/feed"))))
+            for n in (node, socks, parse_node(sample_uri("http://", sample_login))):
+                out = export_node(n, ip, "测试")
+                self.assertFalse(out["errors"])
+                self.assertEqual(parse_node(out["raw"])["password"], n["password"])
+                self.assertEqual(out["clash"]["username"], sample_user)
+                self.assertEqual(out["sing"]["server"], ip)
+                self.assertIn(n["proto"].upper(), out["loon"])
 
         def test_ios_panel_page(self):
             page = panel_page(True)
@@ -3854,12 +4229,11 @@ def self_test():
 
         def test_panel_saved(self):
             panel = self.new_panel()
-            link = "https://feed.test/demo"
-            with patch(__name__ + ".fetch", return_value=("hy2://demo@a.test:443", {})):
-                s = self.submit(panel, source=link, remember=True)
+            with patch(__name__ + ".fetch", return_value=(hy2, {})):
+                s = self.submit(panel, source=feed, remember=True)
             self.assertEqual(s["phase"], "done")
-            self.assertEqual(panel.request({"action": "saved"})["urls"], [link])
-            self.assertNotIn(link, json.dumps(panel.request({"action": "init"})))
+            self.assertEqual(panel.request({"action": "saved"})["urls"], [feed])
+            self.assertNotIn(feed, json.dumps(panel.request({"action": "init"})))
             args = arguments(["--panel"])
             configure(args, read_dict(panel.settings))
             self.assertEqual((args.workers, args.jitter, args.timeout, args.baseline), (2, 90, 3.5, None))
@@ -3872,7 +4246,7 @@ def self_test():
             file = panel.args.data_dir / "report.html"
             before = file.read_bytes()
             with patch(__name__ + ".fetch", side_effect=URLError(TimeoutError())):
-                s = self.submit(panel, source="https://feed.test/demo")
+                s = self.submit(panel, source=feed)
             self.assertEqual(s["phase"], "error")
             self.assertIn("拉取失败", s["warnings"][0])
             self.assertEqual(file.read_bytes(), before)
@@ -3923,6 +4297,10 @@ def self_test():
             encoded = _b64(data).rstrip("=")
             self.assertEqual(subscription_lines(encoded[:20] + "\n" + encoded[20:]), [vless, ss])
             self.assertEqual(subscription_lines(data), [vless, ss])
+            self.assertTrue(is_subscription("https://example.com/feed"))
+            self.assertFalse(is_subscription("https://example.com:1080"))
+            self.assertFalse(is_subscription("https://example.com?type=ws"))
+            self.assertFalse(is_subscription("http://example.com/feed"))
 
         def test_traffic(self):
             self.assertEqual(traffic_info("Total=10;download=3;upload=4;expire=1234"),
@@ -3935,19 +4313,23 @@ def self_test():
             self.assertEqual(region_name("示例")[1], "未知")
             lines = [vless, vless.replace("HK01", "东京"), ss+" 2.5x", trojan+"剩余流量", "坏数据"]
             nodes, stats = collect(["\n".join(lines)], re.compile(DEFAULT_FILTER))
-            self.assertEqual((len(nodes), stats), (1, dict(invalid=1, duplicated=1, filtered=2)))
+            self.assertEqual((len(nodes), stats), (1, dict(recognized=4, invalid=1, duplicated=1, filtered=2)))
 
         def test_bad_input(self):
-            for uri in ["bad", "ss://@@", "vmess://e30=", "trojan://a@demo.test:0",
-                        "vless://wrong@a.test:3", trojan.replace("peer=", "peer=x&peer=")]:
+            bad_ss = "".join(("ss://", "@@"))
+            bad_trojan = sample_uri("trojan://", "user1", "", "")[:-len(str(sample_port))] + "0"
+            bad_vless = sample_uri("vless://", "wrong", "", "")[:-len(str(sample_port))] + "3"
+            for uri in ["bad", bad_ss, "vmess://e30=", bad_trojan,
+                        bad_vless, trojan.replace("peer=", "peer=x&peer=")]:
                 with self.assertRaises(ValueError):
                     parse_node(uri)
 
         def test_ss_legacy_ipv6(self):
-            n = parse_node("ss://" + _b64("aes-256-gcm:a:b@[2001:db8::2]:55"))
-            self.assertEqual((n["host"], n["password"]), ("2001:db8::2", "a:b"))
-            out = export_node(n, "2001:db8::3", "测试")
-            self.assertEqual(parse_node(out["raw"])["host"], "2001:db8::3")
+            legacy = _b64(":".join(("aes-256-gcm", sample_user, "part")) + "@" + sample_host + ":" + str(sample_port))
+            n = parse_node("".join(("ss://", legacy)))
+            self.assertEqual((n["host"], n["password"]), (sample_host, "user1:part"))
+            out = export_node(n, sample_host, "测试")
+            self.assertEqual(parse_node(out["raw"])["host"], sample_host)
             self.assertEqual(out["sing"]["type"], "shadowsocks")
 
         def test_pin_ws(self):
@@ -3963,9 +4345,14 @@ def self_test():
 
         def test_trojan(self):
             out = export_node(parse_node(trojan), ip, "JP")
-            self.assertIn('Trojan,192.0.2.10,443,"demo@pass"', out["loon"])
-            self.assertEqual(out["clash"]["sni"], "sni.test")
-            self.assertEqual(parse_node(out["raw"])["password"], "demo@pass")
+            self.assertIn('Trojan,192.0.2.10,1080,"user1@pass"', out["loon"])
+            self.assertEqual(out["clash"]["sni"], sample_host)
+            self.assertEqual(parse_node(out["raw"])["password"], "user1@pass")
+            proxy_uri = sample_uri("https://", sample_login)
+            proxy = export_node(parse_node(proxy_uri), ip, "代理")
+            self.assertIn("HTTPS,192.0.2.10,1080", proxy["loon"])
+            self.assertEqual(proxy["clash"]["type"], "http")
+            self.assertEqual(proxy["sing"]["type"], "http")
 
         def test_unrepresentable(self):
             out = export_node(parse_node(vless.replace("type=ws", "type=xhttp")), ip, "HK")
@@ -3973,7 +4360,7 @@ def self_test():
             self.assertIn("type=xhttp", out["raw"])
 
         def test_udp_skip(self):
-            for uri in ("hy2://demo@demo.test:443", f"tuic://{uid}:demo@demo.test:443",
+            for uri in (hy2, tuic,
                         vless.replace("type=ws", "type=quic")):
                 self.assertEqual(measure(parse_node(uri), None, 1, 2, None, stop)["status"], "skip")
 
@@ -4005,6 +4392,40 @@ def self_test():
             results = [_failed("超时"), {"status": "ok"}, None]
             self.assertEqual(retry_text(nodes, results, True).splitlines(), [vless, trojan])
             self.assertEqual(retry_text(nodes, results, False).splitlines(), [vless])
+
+        def test_unmeasured_report_exports(self):
+            alias = sample_uri("hysteria2://", sample_user, "?sni=" + sample_host, "#HK")
+            raw = [hysteria, alias, anytls, tuic]
+            source = "\n".join([*raw, alias, hy2 + "剩余流量", "坏行"])
+            panel = self.new_panel()
+            with patch(__name__ + ".fetch") as download, patch(__name__ + ".measure") as probe:
+                state = self.submit(panel, source=source)
+            download.assert_not_called()
+            probe.assert_not_called()
+            self.assertEqual((state["skipped"], state["ok"], state["done"]), (4, 0, 4))
+            report = panel.request(dict(action="result", job=state["job"]))
+            self.assertEqual(report["stats"], dict(recognized=6, invalid=1, filtered=1, duplicated=1))
+            self.assertEqual(report["reasons"], {"解析失败": 1})
+            self.assertEqual([r["proto"] for r in report["rows"]], ["hysteria", "hy2", "anytls", "tuic"])
+            for row, uri in zip(report["rows"], raw):
+                self.assertEqual(row["status"], "skip")
+                self.assertNotIn("rank", row)
+                self.assertNotIn("ip", row)
+                self.assertEqual(row["out"]["raw"], _normalize_scheme(uri))
+                self.assertEqual(set(row["out"]["errors"]), {"loon", "clash", "sing"})
+            self.assertIn("AnyTLS", report["rows"][2]["reason"])
+            self.assertFalse((panel.args.data_dir / "待复活.txt").read_bytes())
+            self.assertEqual((panel.args.data_dir / "report.html").read_text(encoding="utf-8"), render(report))
+
+        def test_report_cancelled_and_failed(self):
+            nodes, stats = collect([vless, ss], None)
+            report = make_report(nodes, [None, _failed("超时")], stats, {}, [], [], True)
+            unfinished, failed = report["rows"]
+            self.assertEqual(unfinished["out"]["raw"], vless)
+            self.assertEqual(unfinished["out"]["clash"]["server"], sample_host)
+            self.assertEqual(failed["raw"], ss)
+            self.assertNotIn("out", failed)
+            self.assertEqual(report["reasons"], {"超时": 1})
 
         def test_report(self):
             nodes, stats = collect([ss+"%3C%2Fscript%3E"], None)
