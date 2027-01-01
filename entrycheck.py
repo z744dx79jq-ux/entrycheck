@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_BASE = "www.apple.com:443"
@@ -954,6 +954,325 @@ def retry_text(nodes, results, retry):
                    if (r and r["status"] == "fail") or (retry and r is None))
 
 
+# 出口检测只用固定的公开站点。独立于入口检测、订阅下载、缓存和导出流程。
+PURITY = {
+    "final": ("IPFinal", "https://api.ipfinal.com/ip-card/card.svg?layout=card&theme=clean&w=480&lang=zh&stamp=auto"),
+    "pure": ("IPPure", "https://my.ippure.com/v1/info"),
+    "cdn": ("cdnping", "https://cdnping.org/json"),
+    "ping": ("ping123", "https://ping123.app/api/me"),
+    "check": ("CheckMyIP", "https://checkmyip.com/json?ip={}"),
+    "coffee": ("Net.Coffee", "https://ip.net.coffee/api/ipv2/lookup/{}"),
+    "clean": ("CleanIP", "https://cleanip.io/{}"),
+}
+MEDIA = {
+    "netflix": ("Netflix", "https://www.netflix.com/title/81280792"),
+    "youtube": ("YouTube Premium", "https://www.youtube.com/premium"),
+    "chatgpt": ("ChatGPT", "https://chatgpt.com/"),
+    "claude": ("Claude", "https://claude.ai/login"),
+    "gemini": ("Gemini", "https://gemini.google.com/"),
+    "disney": ("Disney+", "https://www.disneyplus.com/"),
+    "tiktok": ("TikTok", "https://www.tiktok.com/explore"),
+}
+EXIT_TIMEOUT = 8
+LOON_URL = "loon://on"
+
+
+def store_url(value):
+    """仅在用户主动打开时交给系统，不用此地址发起任何检测。"""
+    if not isinstance(value, str):
+        raise ValueError("请输入 Sub-Store 链接。")
+    value = value.strip()
+    if not value:
+        return ""
+    try:
+        p = urlsplit(value)
+        if (len(value.encode("utf-8")) <= 8192 and p.scheme in ("https", "http") and p.hostname
+                and p.username is None and p.port != 0 and not re.search(r'[\s\x00-\x1f\x7f\\<>"]', value)
+                and not re.search(r'%(?![0-9a-fA-F]{2})', value)):
+            return value
+    except ValueError:
+        pass
+    raise ValueError("请填写完整的 HTTP 或 HTTPS 地址，不能包含空格或登录信息。")
+
+
+class ExitRedirect(HTTPRedirectHandler):
+    # 不带 cookie、认证或面板来源。跨站跳转只用来识别明确的地区限制页。
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        addr = urlsplit(newurl)
+        if (addr.scheme != "https" or addr.hostname != req.host or addr.username is not None
+                or addr.port not in (None, 443)):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def public_page(url):
+    headers = {"User-Agent": f"EntryCheck/{VERSION}", "Accept-Encoding": "identity",
+               "Accept-Language": "en-US,en;q=0.8", "Cache-Control": "no-cache"}
+    opener = build_opener(ProxyHandler({}), ExitRedirect())
+    try:
+        response = opener.open(Request(url, headers=headers), timeout=EXIT_TIMEOUT)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        dest = response.headers.get("Location") if 300 <= response.code < 400 else response.url
+        path = urlsplit(dest or "").path.lower()
+        raw = response.read(3 * 1024 * 1024 if response.code == 200 else 65536)
+        return response.code, path, raw.decode("utf-8-sig", "replace")
+
+
+def public_ip(value):
+    try:
+        addr = ipaddress.ip_address(value) if isinstance(value, str) and "%" not in value else None
+        if addr and addr.is_global and not addr.is_multicast:
+            return str(addr)
+    except ValueError:
+        pass
+    raise ValueError("无有效公网 IP")
+
+
+def score_number(value):
+    if type(value) in (int, float) and 0 <= value <= 100:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\d{1,3}(?:\.\d+)?", value) and float(value) <= 100:
+        return float(value)
+    raise ValueError("未提供有效评分")
+
+
+def short_text(value):
+    # 站点返回的文本不作为 HTML 使用，也不让地址借地区或组织名绕过遮掩。
+    if not isinstance(value, str) or len(value) > 512 or re.search(r"(?:\d+\.){3}\d+|:.*:|https?://", value, re.I | re.S):
+        return ""
+    return " ".join(value.split())[:80]
+
+
+def final_card(text):
+    """读取 IPFinal 官方公开信息卡的可见文字。绝不向页面嵌入第三方 SVG。"""
+    import xml.etree.ElementTree as ET
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        raise ValueError
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        raise ValueError from None
+    if root.tag.split("}")[-1] != "svg":
+        raise ValueError
+    fields = ["".join(n.itertext()).strip() for n in root.findall(".//{*}text")]
+    title = (root.get("aria-label") or root.findtext("{*}title") or "").split(" · ")
+    if len(title) < 2 or "纯净度" not in fields:
+        raise ValueError
+    idx = fields.index("纯净度")
+    score = score_number(fields[idx+1])
+    if score != score_number(title[-1]):
+        raise ValueError
+    tags = [s for s in fields[:idx] if s in ("住宅", "机房", "家宽", "移动", "原生", "广播", "数据中心")]
+    asn = next((s for s in fields if re.match(r"^AS\d+\b", s)), "")
+    return dict(ip=public_ip(title[0]), score=score, metric="纯净度", risk=short_text(fields[idx+2]),
+                geo=short_text(" · ".join(title[1:-1])), asn=short_text(asn), kind=" · ".join(tags))
+
+
+def purity_record(site, text, target=""):
+    if site == "final":
+        return final_card(text)
+    if site == "clean":
+        found = re.search(r'''\bdata-score\s*=\s*["'](\d{1,3})["']''', text)
+        if not found:
+            raise ValueError("页面未公开评分")
+        kind = re.search(r'''\bdata-ip-type\s*=\s*["']([^"']{1,40})["']''', text)
+        return dict(ip=public_ip(target), score=score_number(found[1]), metric="纯净度",
+                    kind=short_text(kind[1]) if kind else "", asn="", geo="", risk="")
+    d = json.loads(text)
+    ip = public_ip(d.get("ip") or target)
+    if target and ip != target:
+        raise ValueError("返回地址与查询地址不同")
+    risk = d.get("risk") or {}
+    network = d.get("network") or d
+    geo = d["geo"]["consensus"] if site == "check" else d
+    metric, score = {
+        "pure": ("风险系数", d.get("fraudScore")), "cdn": ("纯净度", d.get("quality")),
+        "coffee": ("信任分", d.get("trust_score")), "check": ("风险分", risk.get("score")),
+        "ping": ("风险分", risk.get("score"))
+    }[site]
+    level = short_text(risk.get("level")).lower()
+    level = {"low": "低风险", "medium": "中风险", "moderate": "中风险",
+             "high": "高风险", "critical": "极高风险"}.get(level, level)
+    flags = d.get("flags") or {}
+    typ = d.get("type")
+    if isinstance(typ, dict):
+        typ = typ.get("type")
+    kind = {"hosting": "机房", "datacenter": "机房", "isp": "宽带", "residential": "住宅",
+            "mobile": "移动网络"}.get(str(typ).lower(), short_text(typ))
+    if d.get("is_datacenter") is True or flags.get("hosting") is True or risk.get("is_datacenter") is True:
+        kind = "机房"
+    elif d.get("isResidential") is True:
+        kind = "住宅"
+    elif site == "pure" and d.get("isResidential") is False:
+        kind = "非住宅"
+    tags = [kind]
+    for key in ("vpn", "proxy", "tor"):
+        if flags.get(key) is True or any(src.get("is_"+key) is True for src in (d, risk)):
+            tags.append("代理" if key == "proxy" else key.upper())
+    locations = [geo.get("country_name") or geo.get("country") or geo.get("countryCode"),
+                 geo.get("region"), geo.get("city")]
+    region = " · ".join(dict.fromkeys(filter(None, map(short_text, locations))))
+    org = short_text(network.get("as_org") or network.get("asOrganization") or network.get("org") or d.get("asnName"))
+    number = re.fullmatch(r"(?:AS)?(\d{1,10})", str(network.get("asn")), re.I)
+    return dict(ip=ip, score=score_number(score), metric=metric, risk=level, geo=region,
+                asn=((f"AS{number[1]} " if number else "") + org).strip(), kind=" · ".join(filter(None, tags)))
+
+
+def media_record(site, code, path, text):
+    """只看未登录页面的明确证据。拦截、验证码、仅返回 200 均不能说明已解锁。"""
+    import html
+    def verdict(status, detail):
+        return dict(status=status, detail=detail)
+    if code == 451 or re.search(r"/(?:unsupported-country|unsupported-region|not-available)(?:/|$)", path):
+        return verdict("受限", "站点返回地区限制")
+    if code == 429 or re.search(r"<title[^>]*>\s*(?:just a moment|access denied|captcha|verify you are|"
+                                 r"security verification|attention required|robot check)", text, re.I):
+        return verdict("失败", f"站点要求验证或限流 · HTTP {code}")
+    if re.search(r'"(?:code|error)"\s*:\s*"(?:unsupported_country_region_territory|unsupported_country)"', text):
+        return verdict("受限", "不支持当前国家或地区")
+    # 排除翻译词典、脚本和其他套餐里的限制说明。
+    visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", text, flags=re.S | re.I)
+    visible = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", visible)).lower().split()).replace("’", "'")
+    if re.search(r"(?:unavailable|not (?:yet )?available|isn't (?:yet )?available|not supported) "
+                 r"(?:to watch )?(?:where you|in (?:your|this) (?:country|region|location|area))", visible):
+        return verdict("受限", "样本片目在当地不可看" if site == "netflix" else "页面明确提示地区限制")
+    if code != 200:
+        return verdict("失败", f"HTTP {code}，无法判断地区")
+    if site == "netflix" and "netflix" in visible and path.rstrip("/").endswith("/title/81280792"):
+        flag = re.search(r'"isAvailable"\s*:\s*(true|false)\s*,\s*"isOriginal"\s*:\s*false', text)
+        if flag:
+            return verdict("解锁" if flag[1] == "true" else "受限", "非自制样本 · 81280792")
+    if site == "youtube" and "youtube premium" in visible:
+        if re.search(r"premium (?:isn't|is not|isn’t) available in your country", text, re.I):
+            return verdict("受限", "当地不提供 Premium")
+        region = re.search(r'"(?:GL|INNERTUBE_CONTEXT_GL)"\s*:\s*"([A-Z]{2})"', text)
+        if region and re.search(r'get youtube premium|\d[\s\u200b]{0,4}/mo(?:nth)?\b|\d+-month trial for', text, re.I):
+            return verdict("解锁", "公开订阅方案 · " + region[1])
+    if site == "disney" and "disney+" in visible and re.search(r"subscribe now|\d\s*/mo\b|\d per month", visible):
+        return verdict("解锁", "公开套餐页可用")
+    if site == "chatgpt" and "chatgpt" in visible:
+        location = re.search(r'"country"\s*:\s*"([A-Z]{2})"\s*,\s*"region"\s*:', text)
+        if location and re.search(r'"authStatus"\s*:\s*"logged_out"|prompt-textarea|how can i help', text, re.I):
+            return verdict("解锁", "访客入口可用 · " + location[1])
+    if site == "claude" and "claude" in visible and re.search(r"continue with (?:google|email)|enter your email", visible):
+        return verdict("解锁", "登录入口可用")
+    if site == "gemini" and "gemini" in visible:
+        if re.search(r"try gemini|ask gemini|chat with gemini|start a chat", visible):
+            return verdict("解锁", "公开对话入口可用")
+        if "sign in" in visible:
+            return verdict("失败", "仅返回登录页，无法判断地区")
+    if site == "tiktok" and "tiktok" in visible:
+        data = re.search(r'<script\b[^>]*\bid="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', text, re.S)
+        if data:
+            scope = json.loads(data[1])["__DEFAULT_SCOPE__"]
+            explore = scope.get("webapp.explore.categoryList", {})
+            categories = explore.get("categoryList")
+            if explore.get("statusCode") == 0 and isinstance(categories, list) and categories:
+                return verdict("解锁", "公开探索分类可用")
+        location = re.search(r'"(?:region|currentRegion)":"([A-Z]{2})"', text)
+        if location and re.search(r'"(?:itemList|itemModule|exploreList)"\s*:\s*\[\s*\{', text, re.I):
+            return verdict("解锁", "公开探索页 · " + location[1])
+    return verdict("失败", "未找到可靠的公开信号")
+
+
+def check_site(site, target=""):
+    try:
+        if site in MEDIA:
+            return media_record(site, *public_page(MEDIA[site][1]))
+        template = PURITY[site][1]
+        url = template.format(quote(public_ip(target), safe="")) if "{}" in template else template
+        code, _, text = public_page(url)
+        if code != 200:
+            return dict(status="失败", detail=f"HTTP {code}")
+        return dict(status="完成", **purity_record(site, text, target))
+    except (TimeoutError, socket.timeout):
+        detail = "超时"
+    except (URLError, HTTPException, OSError) as exc:
+        cause = getattr(exc, "reason", exc)
+        detail = ("超时" if isinstance(cause, (TimeoutError, socket.timeout)) else
+                  "TLS 验证失败" if isinstance(cause, ssl.SSLError) else
+                  "域名解析失败" if isinstance(cause, socket.gaierror) else "连接失败")
+    except (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+        # 不回显响应正文、原始异常或 URL，避免把出口 IP 显示在错误信息中。
+        detail = str(exc) if str(exc) in ("无有效公网 IP", "未提供有效评分", "页面未公开评分",
+                                          "返回地址与查询地址不同") else "未识别站点返回"
+    return dict(status="失败", detail=detail)
+
+
+class ExitRun:
+    """一站一线程。按截止时间收尾，慢 DNS 和晚到的响应不覆盖超时或下一轮结果。"""
+    def __init__(self, mode):
+        self.mode = mode
+        self.sites = PURITY if mode == "purity" else MEDIA
+        self.lock = threading.Lock()
+        self.rows = {k: dict(status="等待") for k in self.sites}
+        self.stamp = datetime.now().strftime("%H:%M:%S")
+        self.running = True
+
+    def snapshot(self):
+        with self.lock:
+            return dict(mode=self.mode, running=self.running, stamp=self.stamp,
+                        rows=[dict(id=k, name=desc[0], lookup="{}" in desc[1], **self.rows[k])
+                              for k, desc in self.sites.items()])
+
+    def batch(self, sites, closed, target=""):
+        results = queue.Queue()
+        deadlines = {}
+        timed_out = dict(status="失败", detail=f"超时 · {EXIT_TIMEOUT} 秒")
+        def worker(key):
+            try:
+                result = check_site(key, target)
+            except Exception:
+                result = dict(status="失败", detail="站点数据异常")
+            results.put((key, result, time.monotonic()))
+        for key in sites:
+            if closed.is_set():
+                return
+            with self.lock:
+                self.rows[key] = dict(status="检测中")
+            deadlines[key] = time.monotonic() + EXIT_TIMEOUT
+            try:
+                threading.Thread(target=worker, args=(key,), daemon=True).start()
+            except RuntimeError:
+                results.put((key, dict(status="失败", detail="未能启动检测线程"), time.monotonic()))
+        while deadlines and not closed.is_set():
+            left = max(0., min(deadlines.values()) - time.monotonic())
+            try:
+                key, result, finished = results.get(timeout=min(.2, left))
+            except queue.Empty:
+                now = time.monotonic()
+                with self.lock:
+                    for key in [k for k, end in deadlines.items() if end <= now]:
+                        del deadlines[key]
+                        self.rows[key] = timed_out
+                continue
+            if key in deadlines:
+                with self.lock:
+                    self.rows[key] = result if finished <= deadlines.pop(key) else timed_out
+
+    def run(self, closed):
+        try:
+            if self.mode == "media":
+                self.batch(list(MEDIA), closed)
+                return
+            # 先让站点各自回显出口。分流时保留每个地址，指定地址的查询优先用 IPFinal。
+            direct = [key for key, (_, url) in PURITY.items() if "{}" not in url]
+            lookup = [key for key in PURITY if key not in direct]
+            self.batch(direct, closed)
+            target = next((self.rows[k]["ip"] for k in direct if self.rows[k].get("ip")), "")
+            if target:
+                self.batch(lookup, closed, target)
+            else:
+                with self.lock:
+                    for key in lookup:
+                        self.rows[key] = dict(status="失败", detail="未取得可查询的出口地址")
+        finally:
+            with self.lock:
+                self.running = False
+
+
 def make_report(nodes, results, stats, baseline, subscriptions, warnings, interrupted):
     counts = Counter()
     rows = []
@@ -1163,6 +1482,7 @@ footer{position:sticky;bottom:0;z-index:2;background:rgba(255,255,255,.96);borde
   <div><b id="ok">–</b>可用</div><div><b id="fail">–</b>已剔除</div><div><b id="total">–</b>总数</div>
 </div>
 <div id="alerts" role="alert"></div>
+<!-- EXIT_TOOLS -->
 <section class="sheet report-info" aria-label="检测详情">
   <div class="between" id="base"><span class="h"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-6M5 12h1m6-7v1m6 6h1"/><circle cx="12" cy="14" r="1.6"/></svg>直连基准</span><b id="direct">–</b></div>
   <div id="subs"></div>
@@ -1434,8 +1754,37 @@ def panel_page(mobile=False):
     return (HTML.replace("default-src 'none';", "default-src 'none'; connect-src 'self'; img-src data:;")
             .replace("<title>入口检测", '<link rel="icon" href="data:,"><title>节点检测')
             .replace("/* PANEL_STYLE */", PANEL_STYLE)
+            .replace("<!-- EXIT_TOOLS -->", EXIT_TOOLS)
+            .replace('<time id="date"></time>', '<time id="date"></time><span id="outcome"></span>')
             .replace("<!-- PANEL_FORM -->", PANEL_FORM).replace("<!-- PANEL_END -->", "</div>")
             .replace("@@DATA@@", "").replace("<!-- PANEL_SCRIPT -->", script))
+
+
+EXIT_TOOLS = r"""
+<section id="outlets" class="card" aria-labelledby="exitTitle">
+  <div class="between">
+    <h2 class="h" id="exitTitle"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 9h18M3 15h18"/></svg>出口检测</h2>
+    <label class="switch">遮掩 IP<input type="checkbox" role="switch" id="maskIp" checked></label>
+  </div>
+  <p class="route">测节点时关闭 Loon。检测结束后，点「打开 Loon」开启 VPN 并选好节点，回到面板再测出口。</p>
+  <div class="actions probeBtns">
+    <button id="purityBtn">纯净度检测</button>
+    <button id="mediaBtn">媒体解锁检测</button>
+  </div>
+  <button id="resumeTools" class="link" hidden>重新获取出口结果</button>
+  <details id="purityBox" hidden>
+    <summary>纯净度<span id="purityTime"></span></summary>
+    <p class="sub" id="ipSummary"></p>
+    <div id="purityRows"></div>
+    <p class="sub">纯净度、信任分越高越好，风险分、风险系数越低越好。各站标准不同，缺失项不推算。</p>
+  </details>
+  <details id="mediaBox" hidden>
+    <summary>媒体解锁<span id="mediaTime"></span></summary>
+    <p class="sub">解锁仅表示公开页面有可用信号。未验证登录、付费、实际播放或对话。分流时各站出口可能不同。</p>
+    <div id="mediaRows"></div>
+  </details>
+</section>
+"""
 
 
 PANEL_STYLE = r"""
@@ -1499,11 +1848,69 @@ PANEL_STYLE = r"""
 #cancel{display:flex;align-items:center;justify-content:center;gap:7px;color:#c23441;background:#fff0f0;width:100%;margin-top:21px;min-height:49px;border-radius:15px;font-size:16px}
 #busyHint{font-size:14px;margin:16px 0;text-align:center;color:var(--muted)}
 #resultsTop{padding-top:calc(6px + var(--top));flex-wrap:wrap;gap:3px}
-#resultsTop+#report{padding-top:10px}
-#resultsTop .sub{color:var(--green);font-size:13px}
+#reportView #report{padding-top:10px}
 #back{gap:3px}
 #back .icon{width:17px;height:17px}
 #reportView #clip,#reportView #clipHint{display:none}
+/* 报告工具只出现在联机面板。 */
+#outcome{font-size:12px;color:var(--green);margin-left:8px}
+.appLinks{gap:7px}
+.appLinks button{color:var(--blue);white-space:nowrap;padding:7px 10px;background:transparent;font-size:14px}
+.storeLink{gap:0;border-radius:14px;background:#ffffffd9}
+#openStore{padding-right:6px}
+#editStore{padding:5px 9px;position:relative}
+#editStore:before{content:"";position:absolute;left:0;top:12px;height:18px;border-left:1px solid #d4e4f5}
+#editStore .icon{width:17px;height:17px}
+#openLoon{background:var(--primary);color:white;display:flex;align-items:center;gap:3px}
+#openLoon .icon{width:16px;height:16px}
+#outlets{padding:14px 17px 16px;margin-top:14px}
+#outlets .switch{min-height:34px;font-size:13px;gap:7px;margin:0;border:0;color:var(--muted)}
+#outlets .switch input{transform:scale(.85);transform-origin:right center}
+#outlets h2 .icon{width:21px;height:21px}
+.route,#toolMsg,#toolText{font-size:14px;line-height:1.6;color:#4b617d;margin:7px 0 12px}
+.probeBtns button,#toolDialog .actions button{flex:1;min-height:44px;color:var(--blue);background:var(--soft)}
+#toolMsg:empty,#toolError:empty{display:none}
+#toolError{margin:10px 0 0;color:#945409;font-size:13px}
+#toolMsg{margin:8px 0 0;flex:0 0 100%;color:#825508;font-size:13px;background:#fff5d9;border-radius:12px;padding:9px 12px}
+#outlets details{border-top:1px solid var(--line);margin-top:14px}
+#outlets summary{font-size:16px;font-weight:650}
+#outlets summary span{margin-left:auto;color:var(--muted);font-size:12px;font-weight:450}
+#outlets .sub{margin-bottom:9px;line-height:1.6}
+#outlets details p:last-child{margin:9px 0 0}
+.checkRow{padding:12px 0;font-size:14px}
+.checkRow+.checkRow{border-top:1px solid var(--line)}
+.checkRow p{font-size:13px;line-height:1.55;margin:4px 0 0;color:#526986}
+.checkRow b{font-size:15px}
+.checkRow .score{font-weight:600;font-size:13px;color:var(--blue)}
+.checkRow .score b{font-size:20px;margin-left:6px;font-weight:700}
+.checkRow .outIp{font-family:ui-monospace,monospace;color:var(--fg)}
+.checkRow .outIp span{margin-left:7px;font-family:-apple-system,sans-serif;color:var(--muted);font-size:12px}
+#ipFinal{border-radius:17px;background:linear-gradient(125deg,#e4f1ff,#eff8ff);padding:14px 15px 16px;margin:4px 0 3px}
+#ipFinal+.checkRow{border-top:none}
+#ipFinal .score b{font-size:30px;line-height:1.15}
+#ipFinal strong{color:#11519f;font-size:20px}
+#toolDialog{border:none;border-radius:22px;width:min(360px,calc(100% - 32px));margin:auto;color:var(--fg);background:white;
+  padding:22px;position:fixed;inset:0;z-index:12;overflow:auto;max-height:90vh;max-height:90dvh}
+#toolDialog:not([open]){display:none}
+#toolDialog::backdrop{background:#15243b60}
+#toolDialog.legacy{box-shadow:0 0 0 100vmax #15243b60}
+#toolDialog .actions{margin-top:18px}
+#toolDialog #toolConfirm{color:white;background:var(--primary)}
+#storeFields label{font-weight:550;font-size:14px}
+#storeUrl{font-size:16px;width:100%;padding:12px;margin-top:6px}
+#clearStore{color:var(--red);font-size:13px}
+@media(max-width:390px){
+  #resultsTop button{font-size:13px}
+  #resultsTop .appLinks button{padding-inline:8px}
+  #resultsTop #editStore{padding-inline:8px}
+}
+@media(max-width:355px){
+  #resultsTop #openLoon svg{display:none}
+  #resultsTop .appLinks{gap:4px}
+  #resultsTop .appLinks button{padding-inline:6px;font-size:12px}
+  #outlets{padding-inline:13px}
+  .probeBtns button{padding-inline:4px}
+}
 /* 竖屏预留状态栏和底部手势区，短屏仍可滚动到所有操作。 */
 @media(max-height:960px){
   .hero{padding:19px 0 17px}.hero .mark{width:56px;height:56px}.hero h1{margin-top:7px;font-size:31px}
@@ -1537,7 +1944,6 @@ PANEL_STYLE = r"""
   .switch{font-size:14px}.switch small{display:block;margin:0}
   #numbers{gap:7px}#numbers input{font-size:18px}
   #numbers label{font-size:12px}
-  #resultsTop .sub{font-size:12px}
   #panel #live{padding:21px 15px}
   #source{min-height:101px}
 }
@@ -1588,7 +1994,7 @@ PANEL_FORM = r"""
     <label class="switch"><span>直连基准 <small id="host"></small></span><input type="checkbox" role="switch" id="baseline"></label>
     <label class="switch"><span>使用缓存 <small>关闭后清空并重测</small></span><input type="checkbox" role="switch" id="cache"></label>
   </section>
-  <div class="tip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5m0 3.5v.3" stroke-width="2.2"/></svg><p><strong>请先关闭 Loon。</strong>检测时保持 a-Shell 在前台，不要锁屏。结束后手动开回 Loon。</p></div>
+  <div class="tip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5m0 3.5v.3" stroke-width="2.2"/></svg><p><strong>请先关闭 Loon。</strong>检测时保持 a-Shell 在前台，不要锁屏。入口检测结束后可在报告页打开 Loon。</p></div>
   <button id="begin" class="primary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke-width="1.3"/></svg>开始检测</button>
   <div class="sheet secondary">
     <button id="view" class="row-link" hidden><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8m-8 4h8m-8 4h5"/></svg>查看本次报告</span></button>
@@ -1606,8 +2012,29 @@ PANEL_FORM = r"""
 </fieldset>
 <noscript>请在 a-Shell 内置浏览器中允许 JavaScript。</noscript>
 </main>
+<dialog id="toolDialog" aria-labelledby="toolTitle">
+  <h2 id="toolTitle"></h2>
+  <p id="toolText"></p>
+  <div id="storeFields" hidden>
+    <label for="storeUrl">Sub-Store 链接</label>
+    <input type="url" id="storeUrl" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off" placeholder="https://…" maxlength="8192">
+    <button id="clearStore" class="link">清空并删除已存链接</button>
+  </div>
+  <p role="alert" id="toolError"></p>
+  <div class="actions"><button id="toolCancel">取消</button><button id="toolConfirm"></button></div>
+</dialog>
 <div id="reportView" hidden>
-<div id="resultsTop" class="between"><button class="link h" id="back"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 4-8 8 8 8" stroke-width="2.4"/></svg>返回检测面板</button><span class="sub" id="outcome"></span></div>
+<div id="resultsTop" class="between">
+  <button class="link h" id="back" aria-label="返回检测面板"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 4-8 8 8 8" stroke-width="2.4"/></svg>返回面板</button>
+  <div class="h appLinks">
+    <div class="h storeLink">
+      <button id="openStore">打开 Sub-Store</button>
+      <button id="editStore" aria-label="设置 Sub-Store 链接"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M10 2h4l.7 2.4 1.8.8 2.3-1.1 2.8 3-1.2 2.1.7 1.7 1.9.6v3l-2.3.7-.9 1.6 1 2-2.9 2.7-2.1-1.1-1.5.6-.7 2H10l-.8-2-1.6-.7-2.1 1.1-2.8-2.8 1.1-2.1-.7-1.7L1 14v-3.5l2.2-.7.7-1.6-1-2.1 2.9-2.7 2.1 1.1 1.5-.6Z"/></svg></button>
+    </div>
+    <button id="openLoon">打开 Loon <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11" stroke-width="2.4"/></svg></button>
+  </div>
+  <p id="toolMsg" role="status"></p>
+</div>
 """
 
 PANEL_SCRIPT = r"""
@@ -1619,6 +2046,10 @@ const message = text => {
   $("message").hidden = !text;
 };
 function showReport(show) {
+  if (!show && !$("maskIp").checked) {
+    $("maskIp").checked = true;
+    drawExits();
+  }
   $("panel").hidden = show;
   $("reportView").hidden = !show;
   window.scrollTo(0,0);
@@ -1650,6 +2081,199 @@ async function api(action, extra={}) {
     return result;
   } finally { clearTimeout(timer); }
 }
+// 工具对话框不依赖 WKWebView 的 JavaScript 弹窗代理。
+let remindLoon = false, exitRuns = [], pollTimer, launchTimer, hiddenCount = 0;
+const toolMsg = text => {
+  $("toolMsg").textContent = text;
+  if (text && !$("reportView").hidden) $("toolMsg").scrollIntoView({block:"nearest"});
+};
+function askTool(title, text, confirmLabel, link) {
+  const dialog = $("toolDialog"), editing = link !== undefined;
+  if (dialog.hasAttribute("open")) return Promise.resolve(false);
+  $("toolTitle").textContent = title;
+  $("toolText").textContent = text;
+  $("toolConfirm").textContent = confirmLabel;
+  $("toolError").textContent = "";
+  $("storeFields").hidden = !editing;
+  $("storeUrl").value = link || "";
+  $("clearStore").hidden = !link;
+  return new Promise(resolve => {
+    const buttons = [$("toolCancel"), $("toolConfirm"), $("clearStore")];
+    const end = ok => {
+      if (dialog.close) dialog.close(); else dialog.removeAttribute("open");
+      $("storeUrl").value = "";
+      for (const b of buttons) b.onclick = null;
+      dialog.oncancel = null;
+      resolve(ok);
+    };
+    dialog.oncancel = e => { e.preventDefault(); if (!$("toolCancel").disabled) end(false); };
+    $("toolCancel").onclick = () => end(false);
+    const save = async value => {
+      if (value) {
+        try {
+          const parsed = new URL(value);
+          if (!["https:","http:"].includes(parsed.protocol) || parsed.username || parsed.password) throw Error();
+        } catch (_) {
+          $("toolError").textContent = "请输入完整的 HTTP 或 HTTPS 链接。";
+          return;
+        }
+      }
+      for (const b of buttons) b.disabled = true;
+      try {
+        const reply = await api("save-store",{url:value});
+        toolMsg(reply.saved ? "已在本机保存。点「打开 Sub-Store」访问。" : "已清空本机的 Sub-Store 链接。");
+        end(true);
+      } catch (err) {
+        $("toolError").textContent = err.userMessage || "未能保存，请检查本机连接后重试。";
+      } finally {
+        for (const b of buttons) b.disabled = false;
+      }
+    };
+    $("clearStore").onclick = () => save("");
+    $("toolConfirm").onclick = () => {
+      if (!editing) return end(true);
+      const value = $("storeUrl").value.trim();
+      if (value) save(value);
+      else $("toolError").textContent = "请填写链接。删除已保存的链接可点「清空」。";
+    };
+    if (dialog.showModal) dialog.showModal();
+    else { dialog.className = "legacy"; dialog.setAttribute("open",""); }
+    $(editing ? "storeUrl" : "toolCancel").focus();
+  });
+}
+function storeSettings(link) {
+  return askTool("设置 Sub-Store","请填写自己的网页地址，建议使用 HTTPS。链接明文保存在本机，不进入报告、导出或检测请求。","保存",link);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    hiddenCount++;
+    clearTimeout(launchTimer);
+    $("maskIp").checked = true;
+    drawExits();
+  }
+});
+async function launchApp(loon) {
+  if (loon && !await askTool("打开 Loon 并开启 VPN？","将通过 loon://on 请求开启 VPN。请在 Loon 里选好要测的节点，再返回本页。","打开 Loon")) return;
+  if (loon) remindLoon = true;
+  clearTimeout(launchTimer);
+  const before = hiddenCount;
+  const manual = loon ? "若未跳转，请确认已安装 Loon，手动打开并开启 VPN。" : "若未打开，请检查链接或从设置中复制到浏览器。";
+  toolMsg("");
+  try {
+    const data = await api(loon ? "launch-loon" : "launch-store", {confirmed:true});
+    if (!loon && data.url === "") return storeSettings("");
+    if (data.requested === false) { toolMsg(manual); return; }
+    if (data.url) {
+      // 桌面浏览器只在用户点按后打开。禁止传递面板地址和窗口引用。
+      const a = el("a");
+      a.href = data.url;
+      a.rel = "noopener noreferrer";
+      if (!loon) a.target = "_blank";
+      a.click();
+    }
+    if (before === hiddenCount) launchTimer = setTimeout(() => {
+      if (before === hiddenCount && !document.hidden) toolMsg(manual);
+    },2200);
+  } catch (err) {
+    if (before === hiddenCount) toolMsg(err.userMessage || manual);
+  }
+}
+$("openLoon").onclick = () => launchApp(true);
+$("openStore").onclick = () => launchApp(false);
+$("editStore").onclick = async () => {
+  clearTimeout(launchTimer);
+  try { await storeSettings((await api("get-store")).url); }
+  catch (err) { toolMsg(err.userMessage || "无法读取设置，请检查本机连接。"); }
+};
+function displayIp(ip) {
+  if (!$("maskIp").checked) return ip;
+  if (ip.includes(":")) return (ip.split(":")[0] || "••••") + ":••••:…";
+  return ip.split(".").slice(0,2).join(".") + ".•••.•••";
+}
+function exitRow(row, ips) {
+  const box = el("div",undefined,"checkRow"), head = el("div",undefined,"between");
+  if (row.id === "final") box.id = "ipFinal";
+  head.append(el("strong", row.name));
+  box.append(head);
+  if (row.status === "完成") {
+    const score = el("span",row.metric,"score");
+    score.append(el("b",String(row.score)));
+    head.append(score);
+    const ip = el("p",displayIp(row.ip),"outIp");
+    ip.append(el("span",(row.lookup ? "查询" : "出口")+" "+(1+ips.indexOf(row.ip))));
+    box.append(ip);
+    const tags = [row.risk,row.kind].filter(Boolean);
+    if (tags.length) box.append(el("p",tags.join(" · ")));
+    if (row.geo) box.append(el("p",row.geo));
+    if (row.asn) box.append(el("p",row.asn));
+  } else {
+    const color = {"解锁":"good","受限":"mid","失败":"bad"}[row.status] || "sub";
+    head.append(el("b",row.status,color));
+    if (row.detail) box.append(el("p",row.detail));
+  }
+  return box;
+}
+function lockTools(value) {
+  for (const id of ["openLoon","openStore","editStore","purityBtn","mediaBtn"]) $(id).disabled = value;
+}
+function drawExits() {
+  for (const mode of ["purity","media"]) {
+    const run = exitRuns.find(r => r.mode === mode), box = $(mode+"Box");
+    box.hidden = !run;
+    if (!run) { $(mode+"Rows").replaceChildren(); continue; }
+    const ips = [...new Set(run.rows.filter(r=>!r.lookup && r.ip).map(r=>r.ip))];
+    if (mode === "purity") {
+      $("ipSummary").textContent = (ips.length > 1 ? "发现多个出口，可能有分流。请按编号分别看分数。" :
+        "出口为各站看到的地址，查询为指定地址的评分。");
+    }
+    const count = run.rows.filter(r=>!["等待","检测中"].includes(r.status)).length;
+    $(mode+"Time").textContent = run.stamp + " · " + (run.running ? count + "/" + run.rows.length : "已结束");
+    $(mode+"Rows").replaceChildren(...run.rows.map(row=>exitRow(row,ips)));
+  }
+}
+$("maskIp").onchange = drawExits;
+async function syncExits(mode) {
+  const current = job;
+  clearTimeout(pollTimer);
+  $("resumeTools").hidden = true;
+  lockTools(true);
+  try {
+    const data = await (mode ? api("exit-start",{mode,confirmed:true}) : api("exit-status"));
+    if (job !== current) return;
+    exitRuns = data.runs;
+    const running = exitRuns.some(r=>r.running);
+    const active = mode || exitRuns.find(r=>r.running && $(r.mode+"Box").hidden)?.mode;
+    if (active) {
+      $(active+"Box").open = true;
+      $(active === "media" ? "purityBox" : "mediaBox").open = false;
+    }
+    drawExits();
+    if (mode) $("outlets").scrollIntoView({block:"start"});
+    lockTools(running);
+    if (running) pollTimer = setTimeout(()=>syncExits(),500);
+  } catch (err) {
+    if (job !== current) return;
+    lockTools(false);
+    toolMsg(err.userMessage || "本机连接暂时中断。可重新获取结果，无需重测。");
+    $("resumeTools").hidden = false;
+  }
+}
+$("resumeTools").onclick = () => { toolMsg(""); syncExits(); };
+async function confirmProbe(mode) {
+  const purity = mode === "purity";
+  const note = purity ? "7 个公开站点会看到请求 IP，部分站点会收到查到的出口地址。" :
+    "将访问 7 个公开服务的未登录页面。";
+  if (!await askTool(purity ? "开始纯净度检测？" : "开始媒体解锁检测？",
+      "请确认 Loon 已开启、已选好目标节点，且检测流量走该节点。这里只测当前出口，不使用列表勾选项。"+note, "已选好，开始")) return;
+  remindLoon = true;
+  clearTimeout(launchTimer);
+  toolMsg("");
+  $("maskIp").checked = true;
+  await syncExits(mode);
+}
+$("purityBtn").onclick = () => confirmProbe("purity");
+$("mediaBtn").onclick = () => confirmProbe("media");
+
 function appendSource(text) {
   const box = $("source");
   if (!text.trim()) { message("没有可粘贴的文本。"); return; }
@@ -1706,7 +2330,14 @@ async function track(s) {
   if (s.phase === "done") {
     const d = await api("result");
     start(d);
-    $("outcome").textContent = (s.interrupted ? "已取消" : "检测结束")+" · 可开回 Loon";
+    clearTimeout(launchTimer);
+    toolMsg("");
+    exitRuns = [];
+    $("maskIp").checked = true;
+    $("purityBox").open = $("mediaBox").open = false;
+    drawExits();
+    syncExits();
+    $("outcome").textContent = (s.interrupted ? "已取消" : "检测结束");
     $("view").hidden = false;
     $("remember").checked = false;
     $("forget").hidden = !s.saved;
@@ -1729,6 +2360,15 @@ async function begin(retry) {
     $("source").focus();
     return;
   }
+  if (exitRuns.some(r=>r.running)) {
+    message("出口检测还在进行，请回到报告页查看进度。");
+    window.scrollTo(0,0);
+    return;
+  }
+  if (remindLoon) {
+    if (!await askTool("已关闭 Loon？","再次检测节点入口前，请先关闭 Loon，恢复直连。","已关闭，继续")) return;
+    values.loonOff = true;
+  }
   for (const id of ["baseline","cache","remember"]) values[id] = $(id).checked;
   values.source = retry ? "" : $("source").value;
   values.retry = retry;
@@ -1741,6 +2381,11 @@ async function begin(retry) {
   window.scrollTo(0,0);
   try {
     const state = await api("start",values);
+    clearTimeout(pollTimer);
+    clearTimeout(launchTimer);
+    exitRuns = [];
+    remindLoon = false;
+    $("view").hidden = true;
     $("cancel").disabled = false;
     await track(state);
   } catch (err) { problem(err); }
@@ -1758,6 +2403,10 @@ $("view").onclick = () => showReport(true);
 $("exit").onclick = async () => {
   try {
     await api("close");
+    clearTimeout(pollTimer);
+    clearTimeout(launchTimer);
+    exitRuns = [];
+    drawExits();
     $("editor").hidden = $("exit").hidden = $("reconnect").hidden = true;
     $("source").value = "";
     $("heading").dataset.state = "waiting";
@@ -1782,6 +2431,7 @@ async function init() {
       $("release").textContent = "v"+data.version;
       initialized = true;
     }
+    remindLoon = data.remind;
     $("forget").hidden = !data.saved;
     message("");
     stopping = $("cancel").disabled = false;
@@ -1853,7 +2503,7 @@ function confirmRemoval(text) {
       const top = v ? v.offsetTop : 0;
       let end = top + (v ? v.height : innerHeight);
       const dock = document.querySelector("footer");
-      if (dock.offsetHeight && !dock.contains(a)) end = Math.min(end,dock.getBoundingClientRect().top);
+      if (dock.offsetHeight && !dock.contains(a) && !a.closest("dialog")) end = Math.min(end,dock.getBoundingClientRect().top);
       if (r.top < top+8 || r.bottom > end-8) a.scrollIntoView({block:"center",inline:"nearest"});
     },120);
   }
@@ -1862,7 +2512,7 @@ function confirmRemoval(text) {
   if (window.visualViewport) visualViewport.addEventListener("resize",reveal);
   // 单指明确横滑才切换现有面板和报告，避开编辑、勾选、导出和系统选区。
   let origin;
-  const blocked = () => !$("askForget").hidden || !$("manual").hidden || !$("live").hidden ||
+  const blocked = () => $("toolDialog").hasAttribute("open") || !$("askForget").hidden || !$("manual").hidden || !$("live").hidden ||
     !$("reconnect").hidden || !getSelection().isCollapsed;
   addEventListener("touchstart",e => {
     origin = null;
@@ -2168,6 +2818,26 @@ def _release_ui(ui):
             print("未能完全恢复界面，请切回 a-Shell 终端。", flush=True)
 
 
+def open_ios_url(url):
+    """由系统打开外部应用，绝不把当前 WKWebView 导航到第三方页面。"""
+    ui = None
+    try:
+        ui = _MainUI()
+        ui.window()
+        address = ui.call("NSURL", "URLWithString:", ui.string(url))
+        if not address:
+            return False
+        # a-Shell 未必声明可查询 loon，canOpenURL 的否定结果不可靠。
+        # 不向系统传 Python 回调。页面会根据是否切到后台给出手动打开提示。
+        ui.do(ui.call("UIApplication", "sharedApplication"), "openURL:options:completionHandler:",
+              address, ui.call("NSDictionary", "dictionary"), None)
+        return True
+    except Exception:
+        return False
+    finally:
+        _release_ui(ui)
+
+
 def _present_panel(url, args, panel):
     """仅在 a-Shell 面板启动时进入。页面成功发起初始化请求才算全屏打开。"""
     ui = None
@@ -2237,6 +2907,60 @@ class Panel:
         self.state = dict(phase="idle", job=0)
         self.report = None
         self.thread = None
+        self.exits = {}
+        self.exit_thread = None
+        self.remind_loon = False
+
+    def exit_busy(self):
+        return any(run.snapshot()["running"] for run in self.exits.values())
+
+    def report_action(self, action, data):
+        """只在本轮入口检测结束后提供。出口记录单独放内存，不混入节点报告。"""
+        if self.state["phase"] != "done" or self.report is None:
+            raise ValueError("请先完成节点检测。")
+        if action == "exit-status":
+            return {"runs": [run.snapshot() for run in self.exits.values()]}
+        if self.exit_busy():
+            raise ValueError("正在检测出口，请等本轮结束再切换应用或开始其他检测。")
+        if action == "exit-start":
+            mode = data.get("mode")
+            if mode not in ("purity", "media") or data.get("confirmed") is not True:
+                raise ValueError("请确认已开启 Loon 并选好节点。")
+            self.remind_loon = True
+            run = ExitRun(mode)
+            thread = threading.Thread(target=run.run, args=(self.closed,), daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                raise ValueError("未能启动出口检测，请稍后重试。") from None
+            self.exit_thread = thread
+            self.exits[mode] = run
+            return {"runs": [r.snapshot() for r in self.exits.values()]}
+        if action == "launch-loon":
+            if data.get("confirmed") is not True:
+                raise ValueError("请先确认通过 Loon 开启 VPN。")
+            self.remind_loon = True
+            url = LOON_URL
+        else:
+            config = read_dict(self.settings)
+            if action == "save-store":
+                value = store_url(data.get("url"))
+                if value:
+                    config["sub_store"] = value
+                else:
+                    config.pop("sub_store", None)
+                atomic_write(self.settings, json.dumps(config))
+                return {"saved": bool(value)}
+            try:
+                url = store_url(config.get("sub_store", ""))
+            except ValueError:
+                url = ""
+            if action == "get-store" or not url:
+                return {"url": url}
+        # 只允许固定的 Loon 操作和本机保存过的地址，忽略请求附带的其他网址。
+        if _in_ashell(self.args):
+            return {"requested": open_ios_url(url)}
+        return {"url": url}
 
     def update(self, **values):
         with self.lock:
@@ -2281,6 +3005,8 @@ class Panel:
         saved = configure(args, read_dict(self.settings))
         self.cancel = threading.Event()
         self.report = None
+        self.exits.clear()
+        self.remind_loon = False
         self.state = dict(job=self.state["job"] + 1, phase="running", stage="准备输入", done=0, total=0,
                           ok=0, skipped=0, cached=0, invalid=0, reasons={}, warnings=[])
         self.thread = threading.Thread(target=self.run, args=(args, saved, entries), daemon=True)
@@ -2303,9 +3029,13 @@ class Panel:
                 args = self.args
                 return dict(timeout=args.timeout, workers=args.workers, jitter=args.jitter,
                             baseline=bool(args.baseline), host=self.baseline, cache=bool(args.cache),
-                            version=VERSION, state=self.state.copy(), saved=bool(read_dict(self.settings).get("urls")))
-            if action in ("status", "cancel", "result") and data.get("job") != self.state["job"]:
+                            version=VERSION, state=self.state.copy(), remind=self.remind_loon,
+                            saved=bool(read_dict(self.settings).get("urls")))
+            tools = ("exit-start", "exit-status", "get-store", "save-store", "launch-store", "launch-loon")
+            if action in ("status", "cancel", "result", *tools) and data.get("job") != self.state["job"]:
                 raise ValueError("另一页面已启动新检测，请刷新。")
+            if action in tools:
+                return self.report_action(action, data)
             if action == "status":
                 return self.state.copy()
             if action == "result" and self.report is not None:
@@ -2316,6 +3046,10 @@ class Panel:
             if self.state["phase"] == "running":
                 raise ValueError("已有检测正在进行，请等待完成或先取消。")
             if action == "start":
+                if self.exit_busy():
+                    raise ValueError("正在检测出口，请稍后关闭 Loon 再测节点。")
+                if self.remind_loon and data.get("loonOff") is not True:
+                    raise ValueError("重测入口前请先关闭 Loon。")
                 return self.start(data)
             if action == "saved":
                 links = read_dict(self.settings).get("urls", [])
@@ -2435,7 +3169,7 @@ def serve_panel(args, baseline):
                         ui = None
                         ui = _fallback_panel(url, args, panel, "全屏视图连接中断")
                 with panel.lock:
-                    if panel.state["phase"] != "running" and time.monotonic() - panel.last > 900:
+                    if panel.state["phase"] != "running" and not panel.exit_busy() and time.monotonic() - panel.last > 900:
                         panel.closed.set()
         except KeyboardInterrupt:
             print("正在关闭面板并保存进度。")
@@ -2448,6 +3182,8 @@ def serve_panel(args, baseline):
             server.join()
             if panel.thread:
                 panel.thread.join()
+            if panel.exit_thread:
+                panel.exit_thread.join()
     print("面板已关闭。")
     return 0
 
@@ -2703,6 +3439,247 @@ def self_test():
                 panel.thread.join(5)
             self.assertFalse(panel.thread.is_alive())
             return panel.request(dict(action="status", job=state["job"]))
+
+        def test_store_url(self):
+            for link in ("https://store.test/#/a?b=2", "http://localhost:8000/", "https://[2001:db8::1]/"):
+                self.assertEqual(store_url("  " + link + " "), link)
+            for bad in (None, 1, "javascript:alert(1)", "file:///demo", "//store.test", "https://", "https://a@b",
+                        "https://a:0", "http://a:65536", "https://a/\\b", "http://a/b c", "https://a/%xx",
+                        "https://a/\nb", "https://a/" + "x"*8192):
+                with self.subTest(value=str(bad)[:50]), self.assertRaises(ValueError):
+                    store_url(bad)
+
+        def test_store_local(self):
+            panel = self.new_panel()
+            job = self.submit(panel)["job"]
+            def request(action, **args):
+                return panel.request(dict(action=action, job=job, **args))
+            self.assertEqual(request("launch-store"), {"url": ""})
+            url = "https://store.test/#/sample-secret"
+            for link in ("https://store.test/old", url):
+                request("save-store", url=link)
+                self.assertEqual(request("get-store")["url"], link)
+            with self.assertRaises(ValueError):
+                request("save-store", url="file:///demo")
+            request("forget")
+            self.assertEqual(read_dict(panel.settings)["sub_store"], url)
+            job = self.submit(panel)["job"]
+            self.assertEqual(request("get-store")["url"], url)
+            for action in ("init", "status", "saved", "result", "exit-status"):
+                self.assertNotIn("sample-secret", json.dumps(request(action)))
+            for path in panel.settings.parent.iterdir():
+                if path != panel.settings:
+                    self.assertNotIn("sample-secret", path.read_text(encoding="utf-8"))
+            request("save-store", url="")
+            self.assertNotIn("sub_store", read_dict(panel.settings))
+
+        def test_app_launch(self):
+            panel = self.new_panel()
+            panel.args.ashell = True
+            job = self.submit(panel)["job"]
+            url = "https://store.test/#/demo"
+            panel.request(dict(action="save-store", job=job, url=url))
+            with patch(__name__ + ".open_ios_url", return_value=False) as launch:
+                with self.assertRaises(ValueError):
+                    panel.request(dict(action="launch-loon", job=job))
+                launch.assert_not_called()
+                reply = panel.request(dict(action="launch-loon", job=job, confirmed=True, url="loon://off"))
+                self.assertFalse(reply["requested"])
+                launch.assert_called_once_with("loon://on")
+                launch.return_value = True
+                reply = panel.request(dict(action="launch-store", job=job, url="https://other.test/"))
+                self.assertTrue(reply["requested"])
+                launch.assert_called_with(url)
+            self.assertTrue(panel.request(dict(action="init"))["remind"])
+            with self.assertRaises(ValueError):
+                self.submit(panel)
+            self.assertEqual(self.submit(panel, loonOff=True)["phase"], "done")
+
+        def test_ios_jump_failure(self):
+            ui = Mock()
+            ui.do.side_effect = RuntimeError("unavailable")
+            with patch(__name__ + "._MainUI", return_value=ui):
+                self.assertFalse(open_ios_url(LOON_URL))
+            ui.close.assert_called_once()
+            self.assertEqual(ui.do.call_args.args[1], "openURL:options:completionHandler:")
+
+        def test_public_addresses(self):
+            for invalid in ("", None, 123, "example.test", "127.0.0.1", "::1", "fe80::1%en0",
+                            "169.254.1.1", "10.0.0.1", "224.0.0.1", "192.0.2.1/24", "https://demo.test"):
+                with self.assertRaises(ValueError):
+                    public_ip(invalid)
+            for invalid in (False, 101, -1, "n/a", float("nan"), "12/100"):
+                with self.assertRaises(ValueError):
+                    score_number(invalid)
+            self.assertEqual(score_number("0"), 0)
+            self.assertEqual(score_number(100), 100)
+            for value in ("示例 192.0.2.1", "2001:db8::fa", "https://example.test"):
+                self.assertEqual(short_text(value), "")
+
+        def test_ipfinal(self):
+            # 保留地址只在解析样本时放行，线上查询仍拒绝本机和私网地址。
+            fields = ["日本", "AS64496 Example", "住宅", "原生", "纯净度", "89", "低风险"]
+            doc = ('<svg xmlns="http://www.w3.org/2000/svg" aria-label="192.0.2.10 · 日本 · 东京 · 89">' +
+                   "".join("<text>"+v+"</text>" for v in fields) + "</svg>")
+            with patch(__name__ + ".public_ip", side_effect=lambda value: str(ipaddress.ip_address(value))):
+                parsed = final_card(doc)
+                self.assertEqual(parsed, dict(ip=ip, score=89, metric="纯净度", risk="低风险", geo="日本 · 东京",
+                                              asn="AS64496 Example", kind="住宅 · 原生"))
+                for bad in (doc.replace(">89<", ">2<"), "<!DOCTYPE svg>"+doc, "<html/>", "<svg>"):
+                    with self.assertRaises(ValueError):
+                        final_card(bad)
+
+        def test_purity_json(self):
+            samples = {
+                "pure": (dict(fraudScore=0, isResidential=True, asOrganization="Example"), "风险系数", "住宅"),
+                "check": (dict(geo=dict(consensus=dict(country="JP")), network=dict(asn="AS64496"),
+                               risk=dict(score=0, level="low"), type=dict(type="hosting")), "风险分", "机房"),
+                "cdn": (dict(quality=0, flags=dict(hosting=True)), "纯净度", "机房"),
+                "ping": (dict(risk=dict(score=0, level="high"), flags=dict(vpn=True)), "风险分", "VPN"),
+                "coffee": (dict(trust_score="0", is_datacenter=True), "信任分", "机房"),
+            }
+            with patch(__name__ + ".public_ip", side_effect=lambda value: str(ipaddress.ip_address(value))):
+                for key, (data, metric, kind) in samples.items():
+                    payload = json.dumps(dict(data, ip=ip, asn=64496, country="JP"))
+                    r = purity_record(key, payload)
+                    self.assertEqual((r["ip"], r["score"], r["metric"], r["kind"]), (ip, 0, metric, kind))
+                    self.assertIn("AS64496", r["asn"])
+                    self.assertEqual(r["geo"], "JP")
+                    with self.assertRaises(ValueError):
+                        purity_record(key, payload, "192.0.2.99")
+                self.assertEqual(purity_record("clean", '<div data-score="76" data-ip-type="住宅">', ip)["score"], 76)
+                with self.assertRaisesRegex(ValueError, "未公开"):
+                    purity_record("clean", "<title>纯净度 100</title>", ip)
+
+        def test_media_positive(self):
+            demo = {
+                "netflix": 'Netflix <script>{"isAvailable":true,"isOriginal":false}</script>',
+                "youtube": 'YouTube Premium <script>{"GL":"JP","price":"¥900/month"}</script>',
+                "chatgpt": 'ChatGPT <script>{"country":"JP","region":"Tokyo","authStatus":"logged_out"}</script>',
+                "claude": "Claude · Continue with email", "gemini": "Google Gemini · Try Gemini",
+                "disney": "Disney+ $8.99/mo.",
+                "tiktok": ('TikTok<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'
+                           '{"__DEFAULT_SCOPE__":{"webapp.explore.categoryList":'
+                           '{"statusCode":0,"categoryList":[{"name":"演示"}]}}}</script>'),
+            }
+            self.assertEqual(set(demo), set(MEDIA))
+            for key, body in demo.items():
+                with self.subTest(site=key):
+                    path = urlsplit(MEDIA[key][1]).path
+                    self.assertEqual(media_record(key, 200, path, body)["status"], "解锁")
+                    self.assertEqual(media_record(key, 200, path, "<title>Just a moment</title>"+body)["status"], "失败")
+
+        def test_media_evidence(self):
+            for key in MEDIA:
+                for code, path, body, state in [
+                    (200, "/", "普通首页", "失败"), (200, "/", "not yet available in your region", "受限"),
+                    (200, "/", "<script>not available in your country</script>", "失败"),
+                    (200, "/", "Google Gemini Sign in", "失败"), (302, "/unsupported-country", "", "受限"),
+                    (403, "/", '{"code":"unsupported_country_region_territory"}', "受限"),
+                    (403, "/", "Forbidden", "失败"), (429, "/", "rate limited", "失败"), (451, "/", "", "受限")
+                ]:
+                    self.assertEqual(media_record(key, code, path, body)["status"], state)
+            body = "Netflix · This title currently isn’t available to watch in your country."
+            self.assertEqual(media_record("netflix", 200, "/title/81280792", body)["status"], "受限")
+
+        def test_site_errors(self):
+            with patch(__name__ + ".public_page") as fetch_page:
+                for err, expected in [(URLError(socket.timeout()), "超时"), (ssl.SSLError(), "TLS 验证失败"),
+                                      (socket.gaierror(), "域名解析失败"), (OSError(ip), "连接失败")]:
+                    fetch_page.side_effect = err
+                    self.assertEqual(check_site("pure"), dict(status="失败", detail=expected))
+                fetch_page.side_effect = None
+                for reply in [(503, "/", ip), (200, "/", "{}"), (200, "/", ip), (200, "/", "[]")]:
+                    fetch_page.return_value = reply
+                    result = check_site("pure")
+                    self.assertEqual(result["status"], "失败")
+                    self.assertNotIn(ip, result["detail"])
+                fetch_page.reset_mock()
+                self.assertEqual(check_site("check", "127.0.0.1")["status"], "失败")
+                fetch_page.assert_not_called()
+
+        def test_public_request(self):
+            original = Request("https://source.test/page")
+            for url in ("http://source.test/page", "https://other.test", "https://a@source.test/"):
+                self.assertIsNone(ExitRedirect().redirect_request(original, None, 302, "", {}, url))
+            with patch(__name__ + ".build_opener") as make:
+                response = make.return_value.open.return_value
+                response.code, response.url = 200, original.full_url
+                response.read.return_value = b"sample"
+                self.assertEqual(public_page(original.full_url), (200, "/page", "sample"))
+                req = make.return_value.open.call_args.args[0]
+                self.assertIsNone(req.data)
+                self.assertEqual(req.get_method(), "GET")
+                self.assertEqual({k.lower() for k,v in req.header_items()},
+                                 {"user-agent", "accept-encoding", "accept-language", "cache-control"})
+
+        def test_exit_routing(self):
+            for primary in (True, False, None):
+                lookups = []
+                def probe(site, target):
+                    if target:
+                        lookups.append((site, target))
+                    if (primary and site == "final") or (primary is not None and site == "pure"):
+                        return dict(status="完成", ip=ip if site == "final" else "2001:db8::fa")
+                    return dict(status="失败")
+                run = ExitRun("purity")
+                with patch(__name__ + ".check_site", side_effect=probe):
+                    run.run(stop)
+                expected = ip if primary else "2001:db8::fa"
+                self.assertEqual(sorted(lookups), [] if primary is None else
+                                 [(k,expected) for k in ("check", "clean", "coffee")])
+                snap = run.snapshot()
+                self.assertFalse(snap["running"])
+                self.assertEqual(len(snap["rows"]), 7)
+                self.assertEqual(snap["rows"][0]["name"], "IPFinal")
+                self.assertTrue(all(row["status"] in ("完成", "失败") for row in snap["rows"]))
+
+        def test_exit_timeout(self):
+            release, finished = threading.Event(), threading.Event()
+            def slow(site, target):
+                if site == "netflix":
+                    release.wait(2)
+                    finished.set()
+                return dict(status="解锁")
+            run = ExitRun("media")
+            with patch(__name__ + ".check_site", side_effect=slow), patch(__name__ + ".EXIT_TIMEOUT", .2):
+                try:
+                    run.run(stop)
+                finally:
+                    release.set()
+                self.assertTrue(finished.wait(1))
+            self.assertIn("超时", run.rows["netflix"]["detail"])
+            self.assertEqual(run.rows["disney"]["status"], "解锁")
+
+        def test_exit_panel(self):
+            panel = self.new_panel()
+            request = dict(action="exit-start", mode="media", confirmed=True, job=0)
+            with self.assertRaises(ValueError):
+                panel.request(request)
+            request["job"] = self.submit(panel)["job"]
+            for bad in (dict(job=0), dict(confirmed=False), dict(confirmed=1), dict(mode="other")):
+                with self.assertRaises(ValueError):
+                    panel.request(dict(request, **bad))
+            ready = threading.Event()
+            def probe(site, target):
+                ready.wait(2)
+                return dict(status="失败", detail="演示结果")
+            with patch(__name__ + ".check_site", side_effect=probe):
+                try:
+                    self.assertTrue(panel.request(request)["runs"][0]["running"])
+                    with self.assertRaises(ValueError):
+                        self.submit(panel, loonOff=True)
+                    with self.assertRaises(ValueError):
+                        panel.request(request)
+                finally:
+                    ready.set()
+                    panel.exit_thread.join(3)
+            reply = panel.request(dict(request, action="exit-status"))
+            self.assertFalse(reply["runs"][0]["running"])
+            self.assertIn("演示结果", str(reply))
+            self.assertNotIn("演示结果", str(panel.request(dict(request, action="result"))))
+            self.submit(panel, loonOff=True)
+            self.assertFalse(panel.exits)
 
         def test_mixed_input(self):
             blob = _b64("hy2://demo@one.test:443#HK\nhy2://demo@two.test:443#JP")
