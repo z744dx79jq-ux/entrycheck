@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_BASE = "www.apple.com:443"
@@ -1429,12 +1429,13 @@ if ($("data").textContent) {
 
 
 # 静态报告不附带表单、联网权限或回环地址。面板和报告共享列表与导出逻辑。
-def panel_page():
+def panel_page(mobile=False):
+    script = (PANEL_MOBILE if mobile else "") + PANEL_SCRIPT
     return (HTML.replace("default-src 'none';", "default-src 'none'; connect-src 'self'; img-src data:;")
             .replace("<title>入口检测", '<link rel="icon" href="data:,"><title>节点检测')
             .replace("/* PANEL_STYLE */", PANEL_STYLE)
             .replace("<!-- PANEL_FORM -->", PANEL_FORM).replace("<!-- PANEL_END -->", "</div>")
-            .replace("@@DATA@@", "").replace("<!-- PANEL_SCRIPT -->", PANEL_SCRIPT))
+            .replace("@@DATA@@", "").replace("<!-- PANEL_SCRIPT -->", script))
 
 
 PANEL_STYLE = r"""
@@ -1672,7 +1673,8 @@ $("saved").onclick = async () => {
   } catch (err) { problem(err); }
 };
 $("forget").onclick = async () => {
-  if (!confirm("删除本机保存的常用订阅链接？输入框和报告会保留。")) return;
+  const ask = typeof confirmRemoval === "function" ? confirmRemoval : window.confirm.bind(window);
+  if (!await ask("删除本机保存的常用订阅链接？输入框和报告会保留。")) return;
   try {
     await api("forget");
     $("forget").hidden = true;
@@ -1760,7 +1762,10 @@ $("exit").onclick = async () => {
     $("source").value = "";
     $("heading").dataset.state = "waiting";
     $("heading").textContent = "服务已结束";
-    message("可以关闭此页。再次检测请重新运行快捷指令。已生成的报告保存在本机。");
+    if ($("leaveHint")) $("leaveHint").hidden = true;
+    message($("panel").dataset.display === "internalbrowser"
+      ? "请点导航栏的终端图标返回 a-Shell。已生成的报告保存在本机。"
+      : "可以关闭此页。再次检测请重新运行快捷指令。已生成的报告保存在本机。");
   } catch (err) { problem(err); }
 };
 async function init() {
@@ -1769,7 +1774,7 @@ async function init() {
   $("heading").textContent = "正在连接";
   message("");
   try {
-    const data = await api("init");
+    const data = await api("init", {display:$("panel").dataset.display});
     if (!initialized) {
       for (const id of ["timeout","workers","jitter"]) $(id).value = data[id];
       for (const id of ["baseline","cache"]) $(id).checked = data[id];
@@ -1790,6 +1795,433 @@ init();
 """
 
 
+# 只加在 a-Shell 的交互面板中，Mac 和离线报告不加载这些手势或退出提示。
+PANEL_MOBILE = r"""
+<style>
+#panel #exit{position:static;width:100%;min-height:44px;margin:5px 0 0;color:#425d7c;font-size:14px}
+#panel #exit+.secondary{margin-top:6px}
+#leaveHint{font-size:12px;text-align:center;line-height:1.6;color:var(--muted);margin:12px auto}
+#askForget{position:fixed;inset:0;z-index:8;display:grid;place-items:center;background:#15243b55;padding:22px}
+#askForget .card{padding:22px;width:min(100%,340px)}
+#askForget .actions{margin-top:20px}
+#askForget button{flex:1;min-height:45px;color:var(--blue)}
+#askForget #agreeForget{color:var(--red);background:#fff1f2}
+</style>
+<div id="askForget" role="alertdialog" aria-modal="true" aria-labelledby="forgetText" hidden>
+  <div class="card"><p id="forgetText"></p>
+    <div class="actions"><button id="keepSaved">取消</button><button id="agreeForget">删除常用</button></div>
+  </div>
+</div>
+<script>
+"use strict";
+// 自建 WKWebView 没有处理 confirm 的界面代理。保留删除前的二次确认。
+function confirmRemoval(text) {
+  return new Promise(resolve => {
+    const dialog = $("askForget");
+    $("forgetText").textContent = text;
+    const end = ok => {
+      dialog.hidden = true;
+      $("keepSaved").onclick = $("agreeForget").onclick = dialog.onkeydown = null;
+      if (!ok) $("forget").focus();
+      resolve(ok);
+    };
+    $("keepSaved").onclick = () => end(false);
+    $("agreeForget").onclick = () => end(true);
+    dialog.onkeydown = e => { if (e.key === "Escape") end(false); };
+    dialog.hidden = false;
+    $("keepSaved").focus();
+  });
+}
+(() => {
+  const fullscreen = location.hash === "#fullscreen";
+  $("panel").dataset.display = fullscreen ? "fullscreen" : "internalbrowser";
+  const exit = $("exit"), hint = el("p", fullscreen
+    ? "全屏下双指长按 1.5 秒可退出。检测中退出会保留已测结果。"
+    : "结束服务后，请点导航栏的终端图标返回 a-Shell。");
+  hint.id = "leaveHint";
+  $("begin").after(exit);
+  if (fullscreen) exit.textContent = "结束服务，返回终端";
+  $("busyHint").after(hint);
+  // 等待键盘或旋转后的实际可视高度。只在编辑框被挡住时调整位置。
+  let resizeTimer;
+  function reveal() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      const a = document.activeElement;
+      if (!a || !a.matches("textarea,input:not([type=checkbox])")) return;
+      const r = a.getBoundingClientRect(), v = window.visualViewport;
+      const top = v ? v.offsetTop : 0;
+      let end = top + (v ? v.height : innerHeight);
+      const dock = document.querySelector("footer");
+      if (dock.offsetHeight && !dock.contains(a)) end = Math.min(end,dock.getBoundingClientRect().top);
+      if (r.top < top+8 || r.bottom > end-8) a.scrollIntoView({block:"center",inline:"nearest"});
+    },120);
+  }
+  addEventListener("focusin",reveal);
+  addEventListener("resize",reveal);
+  if (window.visualViewport) visualViewport.addEventListener("resize",reveal);
+  // 单指明确横滑才切换现有面板和报告，避开编辑、勾选、导出和系统选区。
+  let origin;
+  const blocked = () => !$("askForget").hidden || !$("manual").hidden || !$("live").hidden ||
+    !$("reconnect").hidden || !getSelection().isCollapsed;
+  addEventListener("touchstart",e => {
+    origin = null;
+    if (e.touches.length === 1 && !blocked() &&
+        !e.target.closest("input,textarea,select,button,label,a,summary,footer,[contenteditable]")) {
+      origin = e.touches[0];
+    }
+  },{passive:true});
+  addEventListener("touchcancel",()=>{origin=null;},{passive:true});
+  addEventListener("touchend",e => {
+    const a = origin;
+    origin = null;
+    if (!a || blocked() || e.touches.length || e.changedTouches.length !== 1) return;
+    const b = e.changedTouches[0], dx = b.clientX-a.clientX, dy = b.clientY-a.clientY;
+    if (Math.abs(dx)<65 || Math.abs(dx)<2*Math.abs(dy)) return;
+    if (dx>0 && !$("reportView").hidden) $("back").click();
+    if (dx<0 && !$("panel").hidden && !$("view").hidden && !$("editor").hidden) $("view").click();
+  },{passive:true});
+})();
+</script>
+"""
+
+
+# 不把 Python 函数注册为原生回调。主线程只执行已核对签名的系统方法。
+class _MainUI:
+    def __init__(self):
+        import ctypes as c
+        self.c = c
+        P = self.P = c.c_void_p
+        lib = c.CDLL(None)
+        if c.sizeof(P) != 8:
+            raise RuntimeError("只支持 64 位")
+        def bind(name, *types):
+            return c.CFUNCTYPE(P, *types)((name, lib))
+        self.cls = bind("objc_getClass", c.c_char_p)
+        self.sel = bind("sel_registerName", c.c_char_p)
+        self.meta = bind("object_getClass", P)
+        self.method = bind("class_getInstanceMethod", P, P)
+        self.encoding = bind("method_getTypeEncoding", P)
+        self.msg = c.cast(lib.objc_msgSend, P).value
+        self.cache = {}
+        self.web = self.box = self.hold = None
+        self.attached = None
+        self.browser_page = None
+        self.restore_bar = self.restore_swipe = False
+        self.pool = self.send(self.k("NSAutoreleasePool"), "new", P)
+        self.calls = self.send(self.k("NSMutableArray"), "new", P)
+
+    def k(self, name):
+        ptr = self.cls(name.encode())
+        if not ptr:
+            raise RuntimeError(name)
+        return ptr
+
+    def send(self, obj, name, result, *args):
+        if not obj:
+            raise RuntimeError(name)
+        types = (result, self.P, self.P, *map(type, args))
+        if types not in self.cache:
+            self.cache[types] = self.c.CFUNCTYPE(*types)(self.msg)
+        return self.cache[types](obj, self.sel(name.encode()), *args)
+
+    def string(self, value):
+        return self.send(self.k("NSString"), "stringWithUTF8String:", self.P, self.c.c_char_p(value.encode()))
+
+    def call(self, obj, name, *args, result="object", repeat=False):
+        c, P = self.c, self.P
+        if isinstance(obj, str):
+            obj = self.k(obj)
+        sel = self.sel(name.encode())
+        method = self.method(self.meta(obj), sel) if obj else None
+        if not method:
+            raise RuntimeError(name)
+        sig = self.send(self.k("NSMethodSignature"), "signatureWithObjCTypes:", P, P(self.encoding(method)))
+        out = P if result == "object" else result
+        if (self.send(sig, "numberOfArguments", c.c_size_t) != len(args)+2 or
+                self.send(sig, "methodReturnLength", c.c_size_t) != (c.sizeof(out) if out else 0)):
+            raise RuntimeError(name)
+        # NSInvocation 从传入的地址复制参数。类型或长度不符时不交给 UIKit。
+        def kind(index):
+            if index < 0:
+                return self.send(sig, "methodReturnType", c.c_char_p)[:1]
+            return self.send(sig, "getArgumentTypeAtIndex:", c.c_char_p, c.c_ulong(index))[:1]
+        codes = {P: (b"@", b"#", b":"), c.c_long: (b"q",), c.c_ulong: (b"Q",),
+                 c.c_bool: (b"B", b"c"), c.c_double: (b"d",), None: (b"v",)}
+        if kind(-1) not in codes[out]:
+            raise RuntimeError(name)
+        invocation = self.send(self.k("NSInvocation"), "invocationWithMethodSignature:", P, P(sig))
+        send = self.send
+        send(invocation, "setSelector:", None, P(sel))
+        send(invocation, "setTarget:", None, P(obj))
+        for i, arg in enumerate(args, 2):
+            value = P(arg) if isinstance(arg, int) or arg is None else arg
+            if kind(i) not in codes[type(value)]:
+                raise RuntimeError(name)
+            send(invocation, "setArgument:atIndex:", None, P(c.addressof(value)), c.c_long(i))
+        # 让临时返回对象跨过主线程的自动释放池，最后仍在主线程放掉 UIKit 引用。
+        send(invocation, "retainArguments", None)
+        send(self.calls, "addObject:", None, P(invocation))
+        def invoke():
+            send(invocation, "performSelectorOnMainThread:withObject:waitUntilDone:", None,
+                 P(self.sel(b"invoke")), P(), c.c_bool(True))
+            if out:
+                value = out()
+                send(invocation, "getReturnValue:", None, P(c.addressof(value)))
+                return value.value
+
+        return invoke if repeat else invoke()
+
+    def do(self, obj, name, *args):
+        self.call(obj, name, *args, result=None)
+
+    def drain(self):
+        if self.pool:
+            self.send(self.pool, "drain", None)
+            self.pool = None
+            self.send(self.calls, "performSelectorOnMainThread:withObject:waitUntilDone:", None,
+                      self.P(self.sel(b"release")), self.P(), self.c.c_bool(True))
+
+    def window(self):
+        get, c = self.call, self.c
+        if not get("NSThread", "isMainThread", result=c.c_bool):
+            raise RuntimeError("主线程不可用")
+        app = get("UIApplication", "sharedApplication")
+        window = get(app, "keyWindow")
+        if not window or not get(window, "rootViewController") or not get(window, "isKeyWindow", result=c.c_bool):
+            raise RuntimeError("没有前台窗口")
+        scene = get(window, "windowScene")
+        if not scene or get(scene, "activationState", result=c.c_long) != 0:
+            raise RuntimeError("窗口未激活")
+        return window
+
+    def show(self, url):
+        c, get, do = self.c, self.call, self.do
+        window = self.window()
+        get(window, "endEditing:", c.c_bool(True), result=c.c_bool)
+        self.web = get("WKWebView", "new")
+        web = self.web
+        do(web, "setAllowsBackForwardNavigationGestures:", c.c_bool(False))
+        do(web, "setTranslatesAutoresizingMaskIntoConstraints:", c.c_bool(False))
+        do(get(web, "scrollView"), "setContentInsetAdjustmentBehavior:", c.c_long(2))
+        self.box = get("UIView", "new")
+        box = self.box
+        do(box, "setTranslatesAutoresizingMaskIntoConstraints:", c.c_bool(False))
+        do(box, "setBackgroundColor:", get("UIColor", "whiteColor"))
+        # 只约束自己创建的父视图。键盘出现、收起和转屏均由 UIKit 重算。
+        guide = get(box, "keyboardLayoutGuide")
+        if not guide:
+            raise RuntimeError("键盘布局不可用")
+        if self.method(self.meta(guide), self.sel(b"setUsesBottomSafeArea:")):
+            do(guide, "setUsesBottomSafeArea:", c.c_bool(False))
+        do(box, "addSubview:", web)
+        # 网页断线或 WebKit 无响应时，双指长按仍可退出。单指横滑继续留给页面。
+        self.hold = get("UILongPressGestureRecognizer", "new")
+        do(self.hold, "setNumberOfTouchesRequired:", c.c_ulong(2))
+        do(self.hold, "setMinimumPressDuration:", c.c_double(1.5))
+        do(self.hold, "addTarget:action:", box, self.P(self.sel(b"removeFromSuperview")))
+        if not self.hold:
+            raise RuntimeError("退出手势不可用")
+        do(box, "addGestureRecognizer:", self.hold)
+
+        def pin(view, parent, keyboard=None):
+            for name in ("topAnchor", "bottomAnchor", "leadingAnchor", "trailingAnchor"):
+                anchor = get(keyboard, "topAnchor") if keyboard and name == "bottomAnchor" else get(parent, name)
+                constraint = get(get(view, name), "constraintEqualToAnchor:", anchor)
+                do(constraint, "setActive:", c.c_bool(True))
+        pin(web, box, guide)
+        # 片段只标识自建视图，不发送给本机 HTTP 服务。回退浏览器仍打开原网址。
+        address = get("NSURL", "URLWithString:", self.string(url + "#fullscreen"))
+        if not address:
+            raise RuntimeError("网址")
+        request = get("NSURLRequest", "requestWithURL:", address)
+        if not request:
+            raise RuntimeError("网址")
+        do(window, "addSubview:", box)
+        pin(box, window)
+        do(window, "layoutIfNeeded")
+        if get(web, "window") != window or not get(web, "loadRequest:", request):
+            raise RuntimeError("未加载")
+
+        # 复用同一条主线程查询，不在服务循环中不断累积临时对象。
+        self.attached = get(box, "superview", repeat=True)
+
+    def _matches_url(self, view, address):
+        current = self.call(view, "URL")
+        return bool(current and self.call(current, "isEqual:", address, result=self.c.c_bool))
+
+    def _browser_owner(self, view, window, address):
+        """核对完整网址、可见性和导航栈归属。旧页面在切换时可能仍挂在窗口上。"""
+        get, c = self.call, self.c
+        if get(view, "window") != window or get(get(window, "rootViewController"), "presentedViewController"):
+            return None
+        node = view
+        for _ in range(64):
+            if not node or get(node, "isHidden", result=c.c_bool) or get(node, "alpha", result=c.c_double) <= .01:
+                return None
+            if node == window:
+                break
+            node = get(node, "superview")
+        else:
+            return None
+        nav_class = self.k("UINavigationController")
+        node = view
+        for _ in range(64):
+            node = get(node, "nextResponder")
+            if not node:
+                break
+            if get(node, "isKindOfClass:", nav_class, result=c.c_bool):
+                top = get(node, "topViewController")
+                if not top or top != get(node, "visibleViewController") or get(top, "presentedViewController"):
+                    return None
+                content = get(top, "viewIfLoaded")
+                if not content or not get(view, "isDescendantOfView:", content, result=c.c_bool):
+                    return None
+                # 遍历视图期间页面也可能发生跳转，最后再核对一次网址。
+                if self._matches_url(view, address):
+                    return node, top
+                break
+        return None
+
+    def _same_browser_page(self):
+        window, view, address, nav, top = self.browser_page
+        return self.window() == window and self._browser_owner(view, window, address) == (nav, top)
+
+    def hide_browser_bar(self, url):
+        """只隐藏当前 EntryCheck 页面的导航栏。"""
+        get, do, c = self.call, self.do, self.c
+        address = get("NSURL", "URLWithString:", self.string(url))
+        web_class = self.k("WKWebView")
+        window = self.window()
+        stack = [window]
+        # SwiftUI 的视图层次会随系统版本变化，不依赖私有类名或固定下标。
+        for _ in range(384):
+            if not stack:
+                break
+            view = stack.pop()
+            if get(view, "isKindOfClass:", web_class, result=c.c_bool):
+                if not self._matches_url(view, address):
+                    continue
+                owner = self._browser_owner(view, window, address)
+                if not owner:
+                    continue
+                nav, top = owner
+                hidden = get(nav, "isNavigationBarHidden", result=c.c_bool)
+                swipe = get(view, "allowsBackForwardNavigationGestures", result=c.c_bool)
+                self.browser_page = window, view, address, nav, top
+                if swipe:
+                    if not self._same_browser_page():
+                        return False
+                    self.restore_swipe = True
+                    do(view, "setAllowsBackForwardNavigationGestures:", c.c_bool(False))
+                if not hidden:
+                    if not self._same_browser_page():
+                        return False
+                    self.restore_bar = True
+                    do(nav, "setNavigationBarHidden:animated:", c.c_bool(True), c.c_bool(False))
+                return get(nav, "isNavigationBarHidden", result=c.c_bool)
+            children = get(view, "subviews")
+            count = get(children, "count", result=c.c_ulong)
+            for i in range(min(count, 128)):
+                child = get(children, "objectAtIndex:", c.c_ulong(i))
+                if child:
+                    stack.append(child)
+        return False
+
+    def close(self):
+        # 某一步中途失败也要撤下已装入的视图。清理出错不能阻断服务关闭或回退。
+        if not self.pool:
+            return
+        def attempt(fn, *args):
+            try:
+                fn(*args)
+            except Exception:
+                pass
+        if self.box:
+            attempt(self.do, self.box, "removeFromSuperview")
+        if self.web:
+            attempt(self.do, self.web, "stopLoading")
+        # a-Shell 的 hideWebView 通知会广播给所有窗口。这里只还原自己改过的设置。
+        if self.browser_page:
+            _, view, _, nav, _ = self.browser_page
+            def restore(obj, name, *args):
+                if self._same_browser_page():
+                    self.do(obj, name, *args)
+            if self.restore_bar:
+                attempt(restore, nav, "setNavigationBarHidden:animated:", self.c.c_bool(False), self.c.c_bool(False))
+            if self.restore_swipe:
+                attempt(restore, view, "setAllowsBackForwardNavigationGestures:", self.c.c_bool(True))
+            self.browser_page = None
+        for obj in (self.hold, self.web, self.box):
+            if obj:
+                attempt(self.send, obj, "performSelectorOnMainThread:withObject:waitUntilDone:", None,
+                        self.P(self.sel(b"release")), self.P(), self.c.c_bool(True))
+        self.attached = None
+        self.drain()
+
+
+def _release_ui(ui):
+    if ui is not None:
+        try:
+            ui.close()
+        except Exception:
+            print("未能完全恢复界面，请切回 a-Shell 终端。", flush=True)
+
+
+def _present_panel(url, args, panel):
+    """仅在 a-Shell 面板启动时进入。页面成功发起初始化请求才算全屏打开。"""
+    ui = None
+    try:
+        ui = _MainUI()
+        ui.show(url)
+        # 等待初始化的 8 秒内每隔 250 ms 检查退出手势。视图已移除时退出优先于 init。
+        for _ in range(32):
+            ready = panel.fullscreen_ready.wait(.25)
+            if panel.closed.is_set() or not ui.attached():
+                panel.closed.set()
+                _release_ui(ui)
+                return None
+            if ready:
+                print("显示方式 · 全屏 WKWebView（双指长按 1.5 秒可退出）", flush=True)
+                return ui
+        raise RuntimeError("页面初始化超时")
+    except BaseException as error:
+        _release_ui(ui)
+        if not isinstance(error, Exception):
+            raise
+        reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+    return _fallback_panel(url, args, panel, reason)
+
+
+def _fallback_panel(url, args, panel, reason):
+    closed = panel.closed
+    if closed.is_set():
+        return None
+    # 始终复用原服务、端口和路径。没有 ctypes 或系统不允许控制导航栏时保留原生返回入口。
+    panel.browser_ready.clear()
+    open_target(url, args)
+    if panel.browser_ready.wait(4):
+        for delay in (.15, .35, .6):
+            if closed.wait(delay):
+                return None
+            ui = None
+            try:
+                ui = _MainUI()
+                if ui.hide_browser_bar(url) and not closed.is_set():
+                    print(f"显示方式 · internalbrowser（已隐藏导航栏，全屏未启用：{reason}）", flush=True)
+                    return ui
+            except BaseException as error:
+                # 中途失败时立即回滚，避免把浏览器的返回入口一直藏到服务退出。
+                _release_ui(ui)
+                if not isinstance(error, Exception):
+                    raise
+                break
+            _release_ui(ui)
+    if not closed.is_set():
+        print(f"显示方式 · internalbrowser（导航栏未隐藏，可点终端图标返回，全屏未启用：{reason}）", flush=True)
+    return None
+
+
 # 本机面板只接受当前随机路径的请求。检测在线程里运行，界面可随时读取快照和取消。
 class Panel:
     def __init__(self, args, baseline):
@@ -1798,6 +2230,8 @@ class Panel:
         self.settings = args.data_dir / "settings.json"
         self.lock = threading.RLock()
         self.closed = threading.Event()
+        self.fullscreen_ready = threading.Event()
+        self.browser_ready = threading.Event()
         self.cancel = threading.Event()
         self.last = time.monotonic()
         self.state = dict(phase="idle", job=0)
@@ -1904,6 +2338,7 @@ def serve_panel(args, baseline):
     from socketserver import TCPServer
 
     panel = Panel(args, baseline)
+    mobile = not args.no_open and _in_ashell(args)
     path = "/" + secrets.token_urlsafe(24)
 
     class LocalServer(ThreadingHTTPServer):
@@ -1914,6 +2349,13 @@ def serve_panel(args, baseline):
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
+
+        def handle(self):
+            # 撤下视图会中断 WebKit 预先打开的连接，未写完的 init 也不计为就绪。
+            try:
+                super().handle()
+            except ConnectionError:
+                pass
 
         def log_message(self, *unused):
             pass
@@ -1929,10 +2371,7 @@ def serve_panel(args, baseline):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            try:
-                self.wfile.write(raw)
-            except OSError:
-                pass
+            self.wfile.write(raw)
 
         def allowed(self):
             return (self.path == path and self.headers.get("Host") == address and
@@ -1940,7 +2379,7 @@ def serve_panel(args, baseline):
 
         def do_GET(self):
             if self.allowed():
-                self.reply(panel_page(), html=True)
+                self.reply(panel_page(mobile), html=True)
             else:
                 self.reply({}, 404)
 
@@ -1964,6 +2403,11 @@ def serve_panel(args, baseline):
                 self.reply({"error": "无法读写本机数据，请检查存储空间。"}, 500)
             else:
                 self.reply(result)
+                if mobile and data.get("action") == "init":
+                    if data.get("display") == "fullscreen":
+                        panel.fullscreen_ready.set()
+                    elif data.get("display") == "internalbrowser":
+                        panel.browser_ready.set()
 
     # 浏览器与 Python 都留在 a-Shell 内。空闲退出后，静态报告仍可单独打开。
     with LocalServer(("127.0.0.1", 0), Handler) as http:
@@ -1974,9 +2418,22 @@ def serve_panel(args, baseline):
         # 先让服务响应，再打开内置浏览器，避免等待首屏加载时互相阻塞。
         server = threading.Thread(target=http.serve_forever, args=(.2,), daemon=True)
         server.start()
+        ui = None
         try:
-            open_target(origin + path, args)
+            url = origin + path
+            if mobile:
+                ui = _present_panel(url, args, panel)
+            else:
+                open_target(url, args)
             while not panel.closed.wait(.5):
+                if ui and ui.attached:
+                    try:
+                        if not ui.attached():
+                            break
+                    except Exception:
+                        _release_ui(ui)
+                        ui = None
+                        ui = _fallback_panel(url, args, panel, "全屏视图连接中断")
                 with panel.lock:
                     if panel.state["phase"] != "running" and time.monotonic() - panel.last > 900:
                         panel.closed.set()
@@ -1986,6 +2443,7 @@ def serve_panel(args, baseline):
             with panel.lock:
                 panel.closed.set()
                 panel.cancel.set()
+            _release_ui(ui)
             http.shutdown()
             server.join()
             if panel.thread:
@@ -2014,7 +2472,7 @@ def arguments(argv):
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "Documents" / "EntryCheck",
                         help="本地数据目录（默认 ~/Documents/EntryCheck）")
     parser.add_argument("--no-open", action="store_true", help="生成后不自动打开")
-    parser.add_argument("--ashell", action="store_true", help="显式用 a-Shell 的 internalbrowser 打开")
+    parser.add_argument("--ashell", action="store_true", help="用 a-Shell 打开，面板优先全屏，静态报告用 internalbrowser")
     args = parser.parse_args(argv)
     if args.panel and (args.url or args.file or args.paste or args.remember or args.retry or args.forget):
         parser.error("--panel 时请在面板中填写来源、管理订阅或复测")
@@ -2061,6 +2519,11 @@ def configure(args, config):
     return saved if isinstance(saved, list) and all(isinstance(v, str) for v in saved) else []
 
 
+def _in_ashell(args):
+    return (args.ashell or sys.platform == "ios" or "/mobile/" in str(args.data_dir)
+            or "SHORTCUTS" in os.environ or (args.panel and os.environ.get("TERM_PROGRAM") == "a-Shell"))
+
+
 def open_target(target, args):
     command = "internalbrowser " + shlex.quote(str(target))
     print("静态报告" if isinstance(target, Path) else "本机面板", target, flush=True)
@@ -2068,7 +2531,7 @@ def open_target(target, args):
         return
     print("a-Shell 打开命令", command, flush=True)
     try:
-        if args.ashell or sys.platform == "ios" or "/mobile/" in str(args.data_dir) or "SHORTCUTS" in os.environ:
+        if _in_ashell(args):
             try:
                 import subprocess
                 if subprocess.run(["internalbrowser", str(target)]).returncode == 0:
@@ -2162,7 +2625,7 @@ def self_test():
     from contextlib import redirect_stdout
     from io import StringIO
     from types import SimpleNamespace
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
 
     uid = "00000000-0000-4000-8000-000000000001"
     vless = f"vless://{uid}@edge.test:443?type=ws&security=tls&path=%2Fdemo#HK01"
@@ -2172,6 +2635,49 @@ def self_test():
                                                id=uid, net="ws", tls="tls", aid=0, path="/a")))
     ip = "192.0.2.10"
     stop = threading.Event()
+    panel_url = "http://127.0.0.1:12345/demo"
+
+    class BrowserUI(_MainUI):
+        """模拟两个 WebView 的 UIKit 查询，保留实际的查找、修改、恢复逻辑。"""
+        def __init__(self):
+            self.pool = True
+            self.web = self.hold = self.box = self.browser_page = None
+            self.restore_bar = self.restore_swipe = False
+            self.c = SimpleNamespace(c_bool=bool, c_ulong=int, c_double=float)
+            self.k = self.string = str
+            self.window = Mock(return_value="window")
+            self.values = {
+                "window": dict(rootViewController="root", subviews=["web", "other"]),
+                "root": dict(presentedViewController=None),
+                "other": dict(URL=panel_url + "-old"),
+                "web": dict(URL=panel_url, window="window", superview="content", nextResponder="nav",
+                            allowsBackForwardNavigationGestures=True),
+                "content": dict(superview="window"),
+                "nav": dict(topViewController="top", visibleViewController="top", isNavigationBarHidden=False),
+                "top": dict(viewIfLoaded="content", presentedViewController=None),
+            }
+            self.writes = []
+
+        def call(self, obj, name, *args, result=None):
+            if name == "URLWithString:": return args[0]
+            if name == "isEqual:": return obj == args[0]
+            if name == "isKindOfClass:":
+                return obj in ("web", "other") if args[0] == "WKWebView" else obj == "nav"
+            if name == "isDescendantOfView:": return args[0] == "content"
+            if name == "count": return len(obj)
+            if name == "objectAtIndex:": return obj[args[0]]
+            if name == "isHidden": return self.values[obj].get(name, False)
+            if name == "alpha": return self.values[obj].get(name, 1.)
+            return self.values[obj][name]
+
+        def do(self, obj, name, value, *args):
+            self.writes.append((obj, name, value))
+            key = {"setNavigationBarHidden:animated:": "isNavigationBarHidden",
+                   "setAllowsBackForwardNavigationGestures:": "allowsBackForwardNavigationGestures"}[name]
+            self.values[obj][key] = value
+
+        def drain(self):
+            self.pool = None
 
     def simulated(values):
         samples = iter(values)
@@ -2208,6 +2714,156 @@ def self_test():
                 self.assertEqual((len(nodes), stats["invalid"]), (4, 0))
             _, raw = split_input([_b64(vless).rstrip("="), _b64(ss).rstrip("=")])
             self.assertEqual(len(collect(raw, None)[0]), 2)
+
+        def test_ios_panel_page(self):
+            page = panel_page(True)
+            self.assertIn("confirmRemoval(", page)
+            self.assertIn("visualViewport", page)
+            self.assertIn("touchend", page)
+            self.assertNotIn("confirmRemoval(", panel_page())
+            self.assertNotIn("leaveHint", HTML)
+
+        def test_fullscreen_ready(self):
+            panel = self.new_panel()
+            with patch(__name__ + "._MainUI") as ui, patch(__name__ + ".open_target") as fallback, redirect_stdout(StringIO()):
+                ui.return_value.show.side_effect = lambda url: panel.fullscreen_ready.set()
+                route = _present_panel(panel_url, None, panel)
+                self.assertIs(route, ui.return_value)
+                fallback.assert_not_called()
+                _release_ui(route)
+                ui.return_value.close.assert_called_once()
+
+        def test_fullscreen_timeout(self):
+            panel = self.new_panel()
+            panel.fullscreen_ready.wait = panel.closed.wait = Mock(return_value=False)
+            overlay, browser = Mock(), Mock()
+            def open_browser(url, args):
+                overlay.close.assert_called_once()
+                panel.browser_ready.set()
+            with patch(__name__ + "._MainUI", side_effect=[overlay, browser]), patch(__name__ + ".open_target") as fallback, redirect_stdout(StringIO()):
+                fallback.side_effect = open_browser
+                route = _present_panel(panel_url, None, panel)
+                fallback.assert_called_once_with(panel_url, None)
+                browser.hide_browser_bar.assert_called_once_with(panel_url)
+                self.assertIs(route, browser)
+                _release_ui(route)
+
+        def test_fullscreen_no_runtime(self):
+            panel = self.new_panel()
+            with patch(__name__ + "._MainUI", side_effect=ImportError), patch(__name__ + ".open_target") as fallback, redirect_stdout(StringIO()):
+                fallback.side_effect = lambda *_: panel.browser_ready.set()
+                self.assertIsNone(_present_panel(panel_url, None, panel))
+                fallback.assert_called_once_with(panel_url, None)
+
+        def test_fullscreen_detached_during_startup(self):
+            for ready in (True, False):
+                panel = self.new_panel()
+                panel.fullscreen_ready.wait = Mock(return_value=ready)
+                with patch(__name__ + "._MainUI") as ui, patch(__name__ + ".open_target") as fallback, redirect_stdout(StringIO()) as log:
+                    ui.return_value.attached.return_value = None
+                    self.assertIsNone(_present_panel(panel_url, None, panel))
+                    self.assertTrue(panel.closed.is_set())
+                    fallback.assert_not_called()
+                    ui.return_value.close.assert_called_once()
+                    self.assertNotIn("全屏 WKWebView", log.getvalue())
+
+        def test_fallback_late_init(self):
+            panel = self.new_panel()
+            panel.browser_ready.wait = lambda _: panel.browser_ready.is_set()
+            with patch(__name__ + "._MainUI") as ui, patch(__name__ + ".open_target") as fallback, redirect_stdout(StringIO()):
+                fallback.side_effect = lambda *_: panel.fullscreen_ready.set()
+                self.assertIsNone(_fallback_panel(panel_url, None, panel, "超时"))
+                ui.assert_not_called()
+
+        def test_browser_restore(self):
+            for hidden, swipe in ((False, True), (True, True), (False, False), (True, False)):
+                ui = BrowserUI()
+                nav, web = ui.values["nav"], ui.values["web"]
+                nav["isNavigationBarHidden"] = hidden
+                web["allowsBackForwardNavigationGestures"] = swipe
+                self.assertTrue(ui.hide_browser_bar(panel_url))
+                self.assertTrue(nav["isNavigationBarHidden"])
+                self.assertFalse(web["allowsBackForwardNavigationGestures"])
+                ui.close()
+                ui.close()
+                self.assertEqual(nav["isNavigationBarHidden"], hidden)
+                self.assertEqual(web["allowsBackForwardNavigationGestures"], swipe)
+                self.assertEqual(len(ui.writes), 2 * (int(not hidden) + int(swipe)))
+                self.assertTrue(all(obj in ("web", "nav") for obj, _, _ in ui.writes))
+
+        def test_browser_scope(self):
+            for obj, key, value in (
+                ("web", "URL", None), ("web", "URL", panel_url + "#fullscreen"),
+                ("web", "URL", panel_url + "?other"), ("web", "window", None),
+                ("web", "isHidden", True), ("content", "alpha", 0),
+                ("root", "presentedViewController", "other"), ("web", "nextResponder", None),
+                ("nav", "visibleViewController", "other"), ("top", "viewIfLoaded", "other"),
+            ):
+                with self.subTest(obj=obj, key=key, value=value):
+                    ui = BrowserUI()
+                    ui.values[obj][key] = value
+                    self.assertFalse(ui.hide_browser_bar(panel_url))
+                    ui.close()
+                    self.assertFalse(ui.writes)
+                    ui = BrowserUI()
+                    self.assertTrue(ui.hide_browser_bar(panel_url))
+                    ui.writes.clear()
+                    ui.values[obj][key] = value
+                    ui.close()
+                    self.assertFalse(ui.writes)
+
+        def test_browser_replaced(self):
+            for switch_window in (False, True):
+                ui = BrowserUI()
+                self.assertTrue(ui.hide_browser_bar(panel_url))
+                ui.writes.clear()
+                if switch_window:
+                    ui.window.return_value = "different"
+                else:
+                    ui.values["new"] = ui.values["top"].copy()
+                    ui.values["nav"].update(topViewController="new", visibleViewController="new")
+                ui.close()
+                self.assertFalse(ui.writes)
+
+        def test_browser_rollback(self):
+            panel, ui = self.new_panel(), BrowserUI()
+            panel.closed.wait = Mock(return_value=False)
+            def fail_after_write(obj, name, value, *args):
+                BrowserUI.do(ui, obj, name, value, *args)
+                if obj == "nav" and value:
+                    raise RuntimeError("界面中断")
+            ui.do = fail_after_write
+            with patch(__name__ + "._MainUI", return_value=ui), patch(__name__ + ".open_target") as fallback, redirect_stdout(StringIO()):
+                fallback.side_effect = lambda *_: panel.browser_ready.set()
+                self.assertIsNone(_fallback_panel(panel_url, None, panel, "超时"))
+            self.assertEqual(len(ui.writes), 4)
+            self.assertFalse(ui.values["nav"]["isNavigationBarHidden"])
+            self.assertTrue(ui.values["web"]["allowsBackForwardNavigationGestures"])
+            self.assertFalse(ui.pool)
+
+        def test_browser_switch_between_writes(self):
+            ui = BrowserUI()
+            def switch_page(*args):
+                BrowserUI.do(ui, *args)
+                ui.values["web"]["URL"] = panel_url + "-new"
+            ui.do = switch_page
+            self.assertFalse(ui.hide_browser_bar(panel_url))
+            ui.close()
+            self.assertEqual(ui.writes, [("web", "setAllowsBackForwardNavigationGestures:", False)])
+
+        def test_browser_retry(self):
+            panel = self.new_panel()
+            panel.closed.wait = Mock(return_value=False)
+            old, current = BrowserUI(), BrowserUI()
+            old.values["web"]["URL"] = panel_url + "-old"
+            with patch(__name__ + "._MainUI", side_effect=[old, current]), patch(__name__ + ".open_target") as fallback, redirect_stdout(StringIO()):
+                fallback.side_effect = lambda *_: panel.browser_ready.set()
+                ui = _fallback_panel(panel_url, None, panel, "加载失败")
+            self.assertIs(ui, current)
+            self.assertFalse(old.writes)
+            self.assertFalse(old.pool)
+            ui.close()
+            self.assertFalse(current.values["nav"]["isNavigationBarHidden"])
 
         def test_panel_options(self):
             panel = self.new_panel()
