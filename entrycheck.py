@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_BASE = "www.apple.com:443"
@@ -1668,13 +1668,24 @@ details[open]>summary::after{transform:rotate(135deg)}
 #breakdown{padding-bottom:13px}
 #brief{font-size:13px;color:var(--muted)}
 .limits{margin:14px 4px 24px}
-.list-heading{font-size:21px;margin:0 2px 12px}
+.list-heading{margin:0 2px 8px}
+.list-heading h2{font-size:21px}
+.list-heading label{min-height:40px;font-size:14px;color:var(--muted)}
 .filters{padding:14px 14px 4px}
+#list{margin-top:14px}
 .searchbox{position:relative}
 .searchbox svg{position:absolute;left:12px;color:#758aa5;pointer-events:none}
 #search{padding:11px 12px 11px 39px}
 .tools{margin-top:10px;flex-wrap:wrap}
-.tools select{flex:1;min-width:90px;padding:6px 7px;color:#304966}
+.tools button{flex:1;min-width:90px;padding:6px 5px;color:#304966;min-height:44px}
+#proto::after{content:"";display:inline-block;margin:0 0 3px 7px;width:6px;height:6px;border:solid var(--blue);border-width:0 2px 2px 0;transform:rotate(45deg)}
+#proto[aria-expanded=true]::after{transform:rotate(225deg);margin-bottom:0}
+#proto[aria-expanded=true],#proto.active{color:var(--blue);background:var(--soft)}
+#sort::after{content:"↑";margin-left:4px;color:var(--blue)}
+#sort.desc::after{content:"↓"}
+#protoOptions{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:6px;margin-top:9px;padding:7px;background:var(--fill);border-radius:16px}
+#protoOptions button{font-size:13px;padding:5px 3px;background:var(--card);min-height:44px}
+#protoOptions button[aria-pressed=true]{color:white;background:var(--primary)}
 .tools label{font-weight:500;font-size:14px;min-height:40px;gap:6px}
 #bulk{font-size:13px;color:var(--muted);flex-wrap:wrap;gap:3px;margin:4px 2px 0}
 #bulk .link{min-height:37px;font-size:13px}
@@ -1717,7 +1728,8 @@ footer{position:sticky;bottom:0;z-index:2;background:rgba(255,255,255,.96);borde
 @media(max-width:370px){
   :root{--gutter:13px;--round:20px}
   .stats{gap:8px}.stats>div{border-radius:17px}
-  .tools{gap:5px}.tools select{min-width:78px;padding:4px;font-size:13px}
+  .tools{gap:5px}.tools button{min-width:78px;padding:4px;font-size:13px}
+  #protoOptions{grid-template-columns:repeat(3,minmax(0,1fr))}
   .tools label,.exports>*{font-size:13px}.exports{gap:5px}
   .line{padding-right:11px}.tick{width:35px}.node strong,.speed{font-size:15px}
   .filters{padding:11px 10px 4px}.sheet{padding:0 14px}
@@ -1757,24 +1769,24 @@ footer{position:sticky;bottom:0;z-index:2;background:rgba(255,255,255,.96);borde
 </div>
 <p id="parsed" class="sub"></p>
 <div id="alerts" role="alert"></div>
-<!-- EXIT_TOOLS -->
 <section class="sheet report-info" aria-label="检测详情">
   <div class="between" id="base"><span class="h"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-6M5 12h1m6-7v1m6 6h1"/><circle cx="12" cy="14" r="1.6"/></svg>直连基准</span><b id="direct">–</b></div>
   <div id="subs"></div>
   <details><summary id="brief">检测详情</summary><div id="breakdown"></div></details>
 </section>
 <p class="caption limits">TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。未测节点默认不勾选，可手动勾选后用「导出勾选项」保留原文或 Base64。</p>
-<h2 class="list-heading">节点列表</h2>
+<div class="list-heading between"><h2>节点列表</h2><label><input id="groupByRegion" type="checkbox">按地区分组</label></div>
 <section class="card filters" aria-label="搜索与筛选">
   <label class="searchbox"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/></svg>
     <input id="search" type="search" autocomplete="off" placeholder="搜索地区、节点原名或主机" aria-label="搜索地区、节点原名或主机">
   </label>
   <div class="tools">
-    <select id="proto" aria-label="筛选协议"><option value="">全部协议</option></select>
-    <select id="sort" aria-label="组内排序"><option value="ms">延迟升序</option><option value="name">按名称</option><option value="proto">按协议</option></select>
+    <button id="proto" type="button" aria-expanded="false" aria-controls="protoOptions">全部协议</button>
+    <button id="sort" type="button">延迟升序</button>
     <label><input id="only" type="checkbox">只看可用</label>
   </div>
-  <div id="bulk" class="between"><span id="shown"></span><div class="h">
+  <div id="protoOptions" role="group" aria-label="筛选协议" hidden></div>
+  <div id="bulk" class="between"><span id="shown" role="status"></span><div class="h">
     <button class="link" id="choose">仅选当前可用</button>
     <button class="link" id="chooseSkip">仅选当前未测</button>
     <button class="link" id="clear">清空</button>
@@ -1860,13 +1872,30 @@ async function copy(text, file, note="") {
     manual(text, file);
   }
 }
+// 自建 WKWebView 中直接展开协议选项，不依赖系统选择器弹窗。
+function showProtocols(open) {
+  $("protoOptions").hidden = !open;
+  $("proto").setAttribute("aria-expanded", String(open));
+  if (open) $("protoOptions").scrollIntoView({block:"nearest"});
+}
+$("proto").onclick = () => showProtocols($("protoOptions").hidden);
+document.addEventListener("click", e => {
+  if (!$("protoOptions").hidden && !e.target.closest("#proto,#protoOptions")) showProtocols(false);
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !$("protoOptions").hidden) {
+    showProtocols(false);
+    $("proto").focus();
+  }
+});
 function start(d) {
   closeOutput();
   for (const id of ["alerts","breakdown","subs","notice","clipHint"]) $(id).replaceChildren();
-  $("proto").length = 1;
-  $("only").checked = false;
-  $("search").value = $("proto").value = "";
-  $("sort").value = "ms";
+  showProtocols(false);
+  $("protoOptions").replaceChildren();
+  $("only").checked = $("groupByRegion").checked = false;
+  $("search").value = "";
+  let proto = "", descending = false;
   $("format").value = "base64";
   const rows = d.rows, s = d.stats;
   const ok = rows.filter(r => r.status === "ok"), failed = rows.filter(r => r.status === "fail");
@@ -1893,10 +1922,18 @@ function start(d) {
     if (h.expire != null) expiry = new Date(h.expire*1000).toLocaleString("zh-CN");
     add("subs", "订阅 " + h.index + " · 剩余 " + left + " · 到期 " + expiry);
   }
-  for (const value of [...new Set(rows.map(r=>r.proto))].sort()) {
-    const option = el("option", value.toUpperCase());
+  const protocols = [...new Set(rows.map(r=>r.proto))].sort();
+  for (const value of ["", ...protocols]) {
+    const option = el("button", value ? value.toUpperCase() : "全部协议");
+    option.type = "button";
     option.value = value;
-    $("proto").append(option);
+    option.onclick = () => {
+      proto = value;
+      showProtocols(false);
+      $("proto").focus({preventScroll:true});
+      draw();
+    };
+    $("protoOptions").append(option);
   }
   const selected = new Set(ok), expanded = new Set();
   const selectedOK = () => ok.filter(r=>selected.has(r));
@@ -1973,27 +2010,44 @@ function start(d) {
     return article;
   }
   function draw() {
-    const key = $("sort").value, proto = $("proto").value, query = $("search").value.trim().toLowerCase();
+    const query = $("search").value.trim().toLowerCase();
+    $("proto").textContent = proto ? proto.toUpperCase() : "全部协议";
+    $("proto").classList.toggle("active", !!proto);
+    for (const option of $("protoOptions").children) option.setAttribute("aria-pressed",String(option.value===proto));
+    $("sort").textContent = descending ? "延迟降序" : "延迟升序";
+    $("sort").classList.toggle("desc", descending);
+    $("sort").title = descending ? "切换为延迟升序" : "切换为延迟降序";
     visible = rows.filter(r => (!$("only").checked || r.status==="ok") && (!proto || r.proto===proto)
       && [r.name,r.original,r.host,r.region].join(" ").toLowerCase().includes(query));
-    visible.sort((a,b) => key==="ms" ? (a.ms ?? Infinity) - (b.ms ?? Infinity) : a[key].localeCompare(b[key],"zh-CN",{numeric:true}));
+    // 两种方向都把没有延迟的失败、未测项放在末尾，保留同值项的原始次序。
+    visible.sort((a,b) => {
+      if (a.ms == null || b.ms == null) return Number(a.ms == null) - Number(b.ms == null);
+      return descending ? b.ms-a.ms : a.ms-b.ms;
+    });
+    const grouped = $("groupByRegion").checked;
     const groups = new Map(), frag = document.createDocumentFragment();
     for (const r of visible) {
-      if (!groups.has(r.region)) groups.set(r.region, []);
-      groups.get(r.region).push(r);
+      const key = grouped ? r.region : "";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(r);
     }
     for (const [region, group] of groups) {
-      const title = el("div",region,"region"), card = el("div",undefined,"group");
-      title.append(el("small", group.length+" 个"));
+      if (region) {
+        const title = el("div",region,"region");
+        title.append(el("small", group.length+" 个"));
+        frag.append(title);
+      }
+      const card = el("div",undefined,"group");
       for (const r of group) card.append(item(r));
-      frag.append(title, card);
+      frag.append(card);
     }
     if (!visible.length) frag.append(el("p",rows.length ? "没有匹配项，请调整筛选条件。" : "没有可列出的节点，请检查输入和过滤规则，或改为粘贴节点原文。","empty"));
     $("list").replaceChildren(frag);
     count();
   }
   $("search").oninput = draw;
-  $("only").onchange = $("proto").onchange = $("sort").onchange = draw;
+  $("only").onchange = $("groupByRegion").onchange = draw;
+  $("sort").onclick = () => { descending = !descending; draw(); };
   function choose(items) {
     closeOutput();
     $("notice").textContent = "";
@@ -2045,9 +2099,9 @@ def panel_page(mobile=False):
     return (HTML.replace("default-src 'none';", "default-src 'none'; connect-src 'self'; img-src data:;")
             .replace("<title>入口检测", '<link rel="icon" href="data:,"><title>节点检测')
             .replace("/* PANEL_STYLE */", PANEL_STYLE)
-            .replace("<!-- EXIT_TOOLS -->", EXIT_TOOLS)
             .replace('<time id="date"></time>', '<time id="date"></time><span id="outcome"></span>')
             .replace("<!-- PANEL_FORM -->", PANEL_FORM).replace("<!-- PANEL_END -->", "</div>")
+            .replace("<!-- EXIT_TOOLS -->", EXIT_TOOLS)
             .replace("@@DATA@@", "").replace("<!-- PANEL_SCRIPT -->", script))
 
 
@@ -2057,11 +2111,12 @@ EXIT_TOOLS = r"""
     <h2 class="h" id="exitTitle"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 9h18M3 15h18"/></svg>出口检测</h2>
     <label class="switch">遮掩 IP<input type="checkbox" role="switch" id="maskIp" checked></label>
   </div>
-  <p class="route">测节点时关闭 Loon。检测结束后，点「打开 Loon」开启 VPN 并选好节点，回到面板再测出口。</p>
+  <p class="route">先开启 Loon 并选好节点，可直接检测当前出口。</p>
   <div class="actions probeBtns">
     <button id="purityBtn">纯净度检测</button>
     <button id="mediaBtn">媒体解锁检测</button>
   </div>
+  <p id="exitMsg" role="status" hidden></p>
   <button id="resumeTools" class="link" hidden>重新获取出口结果</button>
   <details id="purityBox" hidden>
     <summary>纯净度<span id="purityTime"></span></summary>
@@ -2143,7 +2198,7 @@ PANEL_STYLE = r"""
 #back{gap:3px}
 #back .icon{width:17px;height:17px}
 #reportView #clip,#reportView #clipHint{display:none}
-/* 报告工具只出现在联机面板。 */
+/* 首页出口检测与报告页应用入口共用确认对话框。 */
 #outcome{font-size:12px;color:var(--green);margin-left:8px}
 .appLinks{gap:7px}
 .appLinks button{color:var(--blue);white-space:nowrap;padding:7px 10px;background:transparent;font-size:14px}
@@ -2154,15 +2209,16 @@ PANEL_STYLE = r"""
 #editStore .icon{width:17px;height:17px}
 #openLoon{background:var(--primary);color:white;display:flex;align-items:center;gap:3px}
 #openLoon .icon{width:16px;height:16px}
-#outlets{padding:14px 17px 16px;margin-top:14px}
+#panel #outlets{padding-block:10px 13px}
 #outlets .switch{min-height:34px;font-size:13px;gap:7px;margin:0;border:0;color:var(--muted)}
 #outlets .switch input{transform:scale(.85);transform-origin:right center}
 #outlets h2 .icon{width:21px;height:21px}
-.route,#toolMsg,#toolText{font-size:14px;line-height:1.6;color:#4b617d;margin:7px 0 12px}
+.route{font-size:13px;line-height:1.5;color:#526782;margin:2px 0 10px}
+#toolMsg,#toolText{font-size:14px;line-height:1.6;color:#4b617d;margin:7px 0 12px}
 .probeBtns button,#toolDialog .actions button{flex:1;min-height:44px;color:var(--blue);background:var(--soft)}
 #toolMsg:empty,#toolError:empty{display:none}
 #toolError{margin:10px 0 0;color:#945409;font-size:13px}
-#toolMsg{margin:8px 0 0;flex:0 0 100%;color:#825508;font-size:13px;background:#fff5d9;border-radius:12px;padding:9px 12px}
+#toolMsg,#exitMsg{margin:8px 0 0;flex:0 0 100%;color:#825508;font-size:13px;background:#fff5d9;border-radius:12px;padding:9px 12px}
 #outlets details{border-top:1px solid var(--line);margin-top:14px}
 #outlets summary{font-size:16px;font-weight:650}
 #outlets summary span{margin-left:auto;color:var(--muted);font-size:12px;font-weight:450}
@@ -2247,7 +2303,7 @@ PANEL_FORM = r"""
   <svg class="mark" viewBox="0 0 72 72" aria-hidden="true"><use href="#ec-mark"/></svg>
   <h1>EntryCheck</h1>
   <div class="service"><span id="heading" role="status" data-state="waiting">正在连接</span><small id="release"></small></div>
-  <p class="subtitle">在本机检测节点入口，筛选并导出结果</p>
+  <p class="subtitle">检查当前出口，检测并筛选节点入口</p>
 </header>
 <div id="message" role="alert" class="warn" hidden></div>
 <button id="reconnect" class="primary" hidden>重新连接</button>
@@ -2260,6 +2316,7 @@ PANEL_FORM = r"""
 </section>
 <p id="busyHint" hidden>请保持 a-Shell 在前台，不要锁屏或切换网络。</p>
 <fieldset id="editor" disabled>
+  <!-- EXIT_TOOLS -->
   <section class="card">
     <div class="between title-row">
       <h2><label for="source"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 14.5 5-5M8 10l-3.4 3.4a4.3 4.3 0 0 0 6 6L14 16m-4-8 3.4-3.4a4.3 4.3 0 0 1 6 6L16 14"/></svg>订阅与节点</label></h2>
@@ -2285,7 +2342,7 @@ PANEL_FORM = r"""
     <label class="switch"><span>直连基准 <small id="host"></small></span><input type="checkbox" role="switch" id="baseline"></label>
     <label class="switch"><span>使用缓存 <small>关闭后清空并重测</small></span><input type="checkbox" role="switch" id="cache"></label>
   </section>
-  <div class="tip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5m0 3.5v.3" stroke-width="2.2"/></svg><p><strong>请先关闭 Loon。</strong>检测时保持 a-Shell 在前台，不要锁屏。入口检测结束后可在报告页打开 Loon。</p></div>
+  <div class="tip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5m0 3.5v.3" stroke-width="2.2"/></svg><p><strong>测入口请关闭 Loon。</strong>保持前台，不要锁屏。</p></div>
   <button id="begin" class="primary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke-width="1.3"/></svg>开始检测</button>
   <div class="sheet secondary">
     <button id="view" class="row-link" hidden><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8m-8 4h8m-8 4h5"/></svg>查看本次报告</span></button>
@@ -2337,7 +2394,8 @@ const message = text => {
   $("message").hidden = !text;
 };
 function showReport(show) {
-  if (!show && !$("maskIp").checked) {
+  showProtocols(false);
+  if (!$("maskIp").checked) {
     $("maskIp").checked = true;
     drawExits();
   }
@@ -2505,7 +2563,7 @@ function exitRow(row, ips) {
   return box;
 }
 function lockTools(value) {
-  for (const id of ["openLoon","openStore","editStore","purityBtn","mediaBtn"]) $(id).disabled = value;
+  for (const id of ["openLoon","openStore","editStore","purityBtn","mediaBtn","begin","retry"]) $(id).disabled = value;
 }
 function drawExits() {
   for (const mode of ["purity","media"]) {
@@ -2523,10 +2581,19 @@ function drawExits() {
   }
 }
 $("maskIp").onchange = drawExits;
+function resetExits() {
+  clearTimeout(pollTimer);
+  exitRuns = [];
+  $("exitMsg").hidden = $("resumeTools").hidden = true;
+  $("maskIp").checked = true;
+  $("purityBox").open = $("mediaBox").open = false;
+  drawExits();
+  lockTools(false);
+}
 async function syncExits(mode) {
   const current = job;
   clearTimeout(pollTimer);
-  $("resumeTools").hidden = true;
+  $("exitMsg").hidden = $("resumeTools").hidden = true;
   lockTools(true);
   try {
     const data = await (mode ? api("exit-start",{mode,confirmed:true}) : api("exit-status"));
@@ -2539,17 +2606,18 @@ async function syncExits(mode) {
       $(active === "media" ? "purityBox" : "mediaBox").open = false;
     }
     drawExits();
-    if (mode) $("outlets").scrollIntoView({block:"start"});
+    if (mode && !$("panel").hidden) $("outlets").scrollIntoView({block:"start"});
     lockTools(running);
     if (running) pollTimer = setTimeout(()=>syncExits(),500);
   } catch (err) {
     if (job !== current) return;
     lockTools(false);
-    toolMsg(err.userMessage || "本机连接暂时中断。可重新获取结果，无需重测。");
+    $("exitMsg").textContent = err.userMessage || "本机连接暂时中断。可重新获取结果，无需重测。";
+    $("exitMsg").hidden = false;
     $("resumeTools").hidden = false;
   }
 }
-$("resumeTools").onclick = () => { toolMsg(""); syncExits(); };
+$("resumeTools").onclick = () => syncExits();
 async function confirmProbe(mode) {
   const purity = mode === "purity";
   const note = purity ? "7 个公开站点会看到请求 IP，部分站点会收到查到的出口地址。" :
@@ -2560,6 +2628,7 @@ async function confirmProbe(mode) {
   clearTimeout(launchTimer);
   toolMsg("");
   $("maskIp").checked = true;
+  drawExits();
   await syncExits(mode);
 }
 $("purityBtn").onclick = () => confirmProbe("purity");
@@ -2611,7 +2680,7 @@ function progress(s) {
   $("failures").textContent = Object.entries(s.reasons).map(([k,v])=>k+" "+v).join(" · ");
   message(s.warnings.join(" "));
 }
-async function track(s) {
+async function track(s, restoreExits=false) {
   job = s.job;
   while (s.phase === "running") {
     progress(s);
@@ -2623,22 +2692,18 @@ async function track(s) {
     start(d);
     clearTimeout(launchTimer);
     toolMsg("");
-    exitRuns = [];
-    $("maskIp").checked = true;
-    $("purityBox").open = $("mediaBox").open = false;
-    drawExits();
-    syncExits();
     $("outcome").textContent = (s.interrupted ? "已取消" : "检测结束");
     $("view").hidden = false;
     $("remember").checked = false;
     $("forget").hidden = !s.saved;
     $("version").textContent = "EntryCheck " + d.version + " · 已保存静态报告";
     message(d.warnings.join(" "));
-    showReport(true);
+    showReport(!restoreExits);
   } else if (s.phase === "error") {
     message([...s.warnings, s.message].join(" "));
   }
   busy(false);
+  if (restoreExits) await syncExits();
 }
 async function begin(retry) {
   const values = {};
@@ -2652,7 +2717,7 @@ async function begin(retry) {
     return;
   }
   if (exitRuns.some(r=>r.running)) {
-    message("出口检测还在进行，请回到报告页查看进度。");
+    message("出口检测还在进行，请等待结束后再测节点入口。");
     window.scrollTo(0,0);
     return;
   }
@@ -2672,9 +2737,8 @@ async function begin(retry) {
   window.scrollTo(0,0);
   try {
     const state = await api("start",values);
-    clearTimeout(pollTimer);
     clearTimeout(launchTimer);
-    exitRuns = [];
+    resetExits();
     remindLoon = false;
     $("view").hidden = true;
     $("cancel").disabled = false;
@@ -2727,7 +2791,7 @@ async function init() {
     message("");
     stopping = $("cancel").disabled = false;
     busy(data.state.phase === "running" || data.state.phase === "done");
-    await track(data.state);
+    await track(data.state, data.hasExits);
   } catch (err) { problem(err); }
 }
 $("reconnect").onclick = init;
@@ -2739,6 +2803,12 @@ init();
 # 只加在 a-Shell 的交互面板中，Mac 和离线报告不加载这些手势或退出提示。
 PANEL_MOBILE = r"""
 <style>
+/* 将图标与标题并排，给首页的出口操作和入口设置留出空间。 */
+#panel .hero{display:grid;grid-template-columns:auto auto;justify-content:center;column-gap:12px;padding:13px 0}
+#panel .hero .mark{grid-row:1/3;width:49px;height:49px}
+#panel .hero h1{margin:0;font-size:27px;text-align:left}
+#panel .hero .service{justify-content:flex-start}
+#panel .hero .subtitle{display:none}
 #panel #exit{position:static;width:100%;min-height:44px;margin:5px 0 0;color:#425d7c;font-size:14px}
 #panel #exit+.secondary{margin-top:6px}
 #leaveHint{font-size:12px;text-align:center;line-height:1.6;color:var(--muted);margin:12px auto}
@@ -2803,7 +2873,7 @@ function confirmRemoval(text) {
   if (window.visualViewport) visualViewport.addEventListener("resize",reveal);
   // 单指明确横滑才切换现有面板和报告，避开编辑、勾选、导出和系统选区。
   let origin;
-  const blocked = () => $("toolDialog").hasAttribute("open") || !$("askForget").hidden || !$("manual").hidden || !$("live").hidden ||
+  const blocked = () => $("toolDialog").hasAttribute("open") || !$("protoOptions").hidden || !$("askForget").hidden || !$("manual").hidden || !$("live").hidden ||
     !$("reconnect").hidden || !getSelection().isCollapsed;
   addEventListener("touchstart",e => {
     origin = null;
@@ -3206,8 +3276,11 @@ class Panel:
         return any(run.snapshot()["running"] for run in self.exits.values())
 
     def report_action(self, action, data):
-        """只在本轮入口检测结束后提供。出口记录单独放内存，不混入节点报告。"""
-        if self.state["phase"] != "done" or self.report is None:
+        """首页可以独立测出口，报告页的应用跳转仍需本轮报告。"""
+        if action in ("exit-start", "exit-status"):
+            if self.state["phase"] == "running":
+                raise ValueError("正在检测节点入口，请等检测结束后再测出口。")
+        elif self.state["phase"] != "done" or self.report is None:
             raise ValueError("请先完成节点检测。")
         if action == "exit-status":
             return {"runs": [run.snapshot() for run in self.exits.values()]}
@@ -3320,7 +3393,7 @@ class Panel:
                 args = self.args
                 return dict(timeout=args.timeout, workers=args.workers, jitter=args.jitter,
                             baseline=bool(args.baseline), host=self.baseline, cache=bool(args.cache),
-                            version=VERSION, state=self.state.copy(), remind=self.remind_loon,
+                            version=VERSION, state=self.state.copy(), remind=self.remind_loon, hasExits=bool(self.exits),
                             saved=bool(read_dict(self.settings).get("urls")))
             tools = ("exit-start", "exit-status", "get-store", "save-store", "launch-store", "launch-loon")
             if action in ("status", "cancel", "result", *tools) and data.get("job") != self.state["job"]:
@@ -3960,11 +4033,67 @@ def self_test():
             self.assertIn("超时", run.rows["netflix"]["detail"])
             self.assertEqual(run.rows["disney"]["status"], "解锁")
 
+        def test_home_exit_without_report(self):
+            panel = self.new_panel()
+            self.assertEqual(panel.request(dict(action="exit-status", job=0)), {"runs": []})
+            with self.assertRaises(ValueError):
+                panel.request(dict(action="launch-loon", job=0, confirmed=True))
+            with patch(__name__ + ".check_site", return_value=dict(status="失败", detail="本地模拟")) as probe:
+                for mode in ("purity", "media"):
+                    request = dict(action="exit-start", mode=mode, confirmed=True, job=0)
+                    with self.assertRaises(ValueError):
+                        panel.request(dict(request, confirmed=False))
+                    panel.request(request)
+                    panel.exit_thread.join(3)
+                    self.assertFalse(panel.exit_busy())
+                self.assertTrue(probe.called)
+            init = panel.request({"action": "init"})
+            self.assertTrue(init["remind"] and init["hasExits"] and init["baseline"])
+            self.assertEqual(init["state"]["phase"], "idle")
+            self.assertIsNone(panel.report)
+            self.assertFalse(list(panel.args.data_dir.iterdir()))
+            runs = panel.request(dict(action="exit-status", job=0))["runs"]
+            self.assertEqual([r["mode"] for r in runs], ["purity", "media"])
+            with self.assertRaises(ValueError):
+                self.submit(panel)
+            self.assertEqual(self.submit(panel, loonOff=True)["phase"], "done")
+            self.assertFalse(panel.request({"action": "init"})["hasExits"])
+
+        def test_home_tools_layout(self):
+            for mobile in (False, True):
+                page = panel_page(mobile)
+                home, report = page.split('<div id="reportView"')
+                for key in ("purityBtn", "mediaBtn", "maskIp", "purityBox", "mediaBox", "baseline"):
+                    self.assertEqual(home.count(f'id="{key}"'), 1)
+                    self.assertNotIn(f'id="{key}"', report)
+                    self.assertNotIn(f'id="{key}"', HTML)
+                self.assertIn('id="direct"', report)
+                self.assertIn('id="openLoon"', report)
+                self.assertIn('id="openStore"', report)
+
+        def test_report_controls(self):
+            nodes, stats = collect([trojan, hy2, ss, anytls], None)
+            data = make_report(nodes, [simulated([55, 10, 45, 20]), _skipped(nodes[1]),
+                                       simulated([25, 50, 35, 60]), _skipped(nodes[3])],
+                               stats, {"ms": 12}, [], [], False)
+            self.assertEqual([r.get("ms") for r in data["rows"]], [15, None, 30, None])
+            for page in (render(data), panel_page(), panel_page(True)):
+                self.assertIn('aria-controls="protoOptions"', page)
+                self.assertIn('id="protoOptions" role="group"', page)
+                self.assertIn('id="sort" type="button"', page)
+                self.assertIn("延迟降序", page)
+                self.assertIn("延迟升序", page)
+                self.assertNotIn('<select id="proto"', page)
+                self.assertNotIn('<select id="sort"', page)
+
         def test_exit_panel(self):
             panel = self.new_panel()
             request = dict(action="exit-start", mode="media", confirmed=True, job=0)
-            with self.assertRaises(ValueError):
+            panel.update(phase="running")
+            with patch(__name__ + ".check_site") as probe, self.assertRaises(ValueError):
                 panel.request(request)
+            probe.assert_not_called()
+            panel.update(phase="idle")
             request["job"] = self.submit(panel)["job"]
             for bad in (dict(job=0), dict(confirmed=False), dict(confirmed=1), dict(mode="other")):
                 with self.assertRaises(ValueError):
