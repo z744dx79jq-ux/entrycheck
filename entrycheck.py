@@ -29,6 +29,7 @@ from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 VERSION = "2.4.1"
+DEFAULT_PROBE_URL = "http://cp.cloudflare.com/generate_204"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_BASE = "www.apple.com:443"
@@ -871,7 +872,8 @@ def make_context(alpn):
 
 
 def cache_key(node, args):
-    return f"{VERSION}:{args.timeout}:{args.jitter}:{node_key(node)}"
+    probe = getattr(args, "probe_url", "")
+    return f"{VERSION}:{args.timeout}:{args.jitter}:{probe}:{node_key(node)}"
 
 
 def run_checks(nodes, args, cache, notify=None, cancel=None):
@@ -912,7 +914,7 @@ def run_checks(nodes, args, cache, notify=None, cancel=None):
                 break
             try:
                 value = measure(nodes[i], resolver, args.timeout, args.jitter, context, stop,
-                                connect_target=args.baseline)
+                                connect_target=getattr(args, "probe_target", args.baseline))
             except Cancelled:
                 break
             except Exception as e:
@@ -1249,8 +1251,35 @@ EXIT_TIMEOUT = 8
 LOON_URL = "loon://on"
 
 
+def probe_url_value(value):
+    """校验可保存的测活链接，并返回原始地址。"""
+    if not isinstance(value, str):
+        raise ValueError("测活链接需要是文字。")
+    value = value.strip()
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or parts.fragment or any(ord(ch) < 32 or ch.isspace() for ch in value)):
+            raise ValueError
+        if parts.port is not None and not 1 <= parts.port <= 65535:
+            raise ValueError
+        _node_host(parts.hostname)
+    except ValueError:
+        raise ValueError("测活链接需要是完整的 HTTP 或 HTTPS 地址。") from None
+    return value
+
+
+def probe_target(value):
+    value = probe_url_value(value)
+    parts = urlsplit(value)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return _node_host(parts.hostname), port
+
+
 # --------------------------- 多后端服务（面板增量模块） ---------------------------
 BACKEND_SUFFIX = "-筛选版"
+BACKEND_PLACEHOLDERS = tuple("https://example.com/" + slot for slot in ("aaa", "bbb", "ccc"))
 
 
 def backend_config_path(data_dir):
@@ -1278,9 +1307,10 @@ def backend_address(value):
 def backend_read_config(path, create=False):
     """后端列表独立保存，首次打开后端卡片时生成空模板。"""
     if not path.exists():
+        values = list(BACKEND_PLACEHOLDERS)
         if create:
-            atomic_write(path, json.dumps({"backends": []}, ensure_ascii=False, indent=2) + "\n")
-        return []
+            atomic_write(path, json.dumps({"backends": values}, ensure_ascii=False, indent=2) + "\n")
+        return values
     data = read_dict(path)
     values = data.get("backends", []) if isinstance(data, dict) else []
     if isinstance(values, str):
@@ -1293,6 +1323,12 @@ def backend_read_config(path, create=False):
             continue
         if value not in result:
             result.append(value)
+    # 三个占位槽位始终保留，真实地址追加在其前后都不会丢失。
+    for placeholder in BACKEND_PLACEHOLDERS:
+        if placeholder not in result:
+            result.append(placeholder)
+        if create:
+            atomic_write(path, json.dumps({"backends": result}, ensure_ascii=False, indent=2) + "\n")
     return result
 
 
@@ -1302,6 +1338,10 @@ def backend_write_config(path, values):
         value = backend_address(value)
         if value not in clean:
             clean.append(value)
+    # 保留三个占位槽位，用户地址仍按原顺序持久化，列表可继续增加。
+    for placeholder in BACKEND_PLACEHOLDERS:
+        if placeholder not in clean:
+            clean.append(placeholder)
     atomic_write(path, json.dumps({"backends": clean}, ensure_ascii=False, indent=2) + "\n")
     return clean
 
@@ -1399,12 +1439,13 @@ def backend_catalog(backend, timeout=10):
                            for index, value in enumerate(_backend_items(payload, keys))]
         except (HTTPError, OSError, URLError, ValueError) as exc:
             result["warnings"].append(endpoint + " · " + str(exc)[:160])
-    names = {item["name"] for group in (result["subscriptions"], result["collections"]) for item in group}
+    names = {(item["kind"], item["name"])
+             for group in (result["subscriptions"], result["collections"]) for item in group}
     for group in (result["subscriptions"], result["collections"]):
         for item in group:
             if item["count"] is None and item["content"]:
                 item["count"] = len(collect([item["content"]], None)[0])
-            item["filtered"] = (item["name"] + BACKEND_SUFFIX) in names
+            item["filtered"] = (item["kind"], item["name"] + BACKEND_SUFFIX) in names
     return result
 
 
@@ -1432,18 +1473,22 @@ def backend_upload(backend, item, content, timeout):
 def backend_pipeline(backend, args, cancel, notify):
     """一次手动流水线，调用原有 collect/run_checks，不创建常驻任务。"""
     catalog = backend_catalog(backend, timeout=max(args.timeout, 10))
-    items = catalog["subscriptions"] + catalog["collections"]
+    # 已存在的筛选版只用于展示对应关系，避免再次运行生成「-筛选版-筛选版」。
+    items = [item for item in catalog["subscriptions"] + catalog["collections"]
+             if not item["name"].endswith(BACKEND_SUFFIX)]
     warnings = list(catalog["warnings"])
     completed, uploads = [], []
     local_args = argparse.Namespace(timeout=args.timeout, workers=args.workers, jitter=args.jitter,
-                                    retry=False, cache=0, baseline=None)
+                                    retry=False, cache=0, baseline=None,
+                                    probe_url=getattr(args, "probe_url", DEFAULT_PROBE_URL),
+                                    probe_target=getattr(args, "probe_target", None))
     for index, item in enumerate(items, 1):
         if cancel.is_set():
             break
         notify(stage=f"读取 {index}/{len(items)} · {item['name']}", done=index - 1, total=len(items), ok=0)
         try:
             text = backend_item_text(item, args.timeout)
-            nodes, stats = collect([text], None)
+            nodes, stats = collect([text], getattr(args, "pattern", None))
             def progress(**state):
                 state.update(stage=f"检测 {index}/{len(items)} · {item['name']}",
                              item=index, items=len(items), invalid=stats["invalid"])
@@ -2317,7 +2362,7 @@ def panel_page(mobile=False):
             .replace("<!-- PANEL_FORM -->", PANEL_FORM).replace("<!-- PANEL_END -->", "</div>")
             .replace("<!-- EXIT_TOOLS -->", EXIT_TOOLS)
             .replace("<!-- BACKEND_TOOLS -->", BACKEND_TOOLS)
-            .replace("@@DATA@@", "").replace("<!-- PANEL_SCRIPT -->", script + BACKEND_SCRIPT))
+            .replace("@@DATA@@", "").replace("<!-- PANEL_SCRIPT -->", script + PROBE_SCRIPT + BACKEND_SCRIPT))
 
 
 EXIT_TOOLS = r"""
@@ -2385,6 +2430,7 @@ PANEL_STYLE = r"""
 #numbers label{flex-direction:column;gap:1px;justify-content:center;min-width:0;background:var(--fill);border-radius:15px;padding:9px 3px 7px;font-size:13px;color:#546c89}
 #numbers input{width:100%;text-align:center;font-size:21px;line-height:1.35;font-weight:650;background:none;min-height:31px;padding:0;border-radius:7px;-moz-appearance:textfield;appearance:textfield}
 #numbers input::-webkit-inner-spin-button,#numbers input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.probe-row{display:flex;align-items:center;gap:8px;min-height:51px;border-top:1px solid var(--line);font-size:14px;font-weight:500}.probe-row span{flex:0 0 auto}.probe-row input{flex:1;min-width:0;height:36px;border:1px solid var(--line);border-radius:10px;padding:6px 9px;background:#fff;color:var(--fg);font:12px ui-monospace,monospace}.probe-row button{flex:0 0 auto;padding:5px 3px;font-size:13px}
 #numbers input:invalid{box-shadow:inset 0 0 0 1px var(--red)}
 .tip{display:flex;align-items:flex-start;gap:10px;margin:0 0 16px;color:#765116;background:#fff5dc}
 .tip .icon{color:#b9770b;margin-top:1px}
@@ -2519,7 +2565,7 @@ BACKEND_TOOLS = r"""
   <p id="backendMessage" class="sub" role="status"></p>
   <div id="backendList"><p class="empty">正在读取后端服务列表。</p></div>
   <section id="backendDetail" hidden>
-    <div class="between backendDetailHead"><div><b id="backendName"></b><p id="backendStatus" class="sub"></p></div><button id="backendBack" class="link">返回列表</button></div>
+    <div class="between backendDetailHead"><div><b id="backendName"></b><p id="backendStatus" class="sub"><span id="backendDetailDot" class="backendDot"></span><span id="backendStatusText"></span></p></div><button id="backendBack" class="link">返回列表</button></div>
     <div class="actions"><button id="backendRefresh">刷新条目</button><button id="backendRun" class="primary">筛选并回传</button></div>
     <p id="backendJobMessage" class="sub" role="status"></p>
     <div id="backendCatalog"><p class="empty">请选择后端服务。</p></div>
@@ -2531,8 +2577,22 @@ BACKEND_STYLE = r"""
 /* 后端模块沿用浅色 siboot 卡片，仅增加暗色顶栏、等宽数值和轮廓发光。 */
 #backendService{position:relative;overflow:hidden;background:linear-gradient(145deg,#f9fbff,#eef6ff);border-color:#c9dff2}
 #backendService:before{content:"";position:absolute;inset:0 0 auto;height:3px;background:linear-gradient(90deg,#6454ff,#53f6e1);opacity:.9}
-.backendAdd{display:flex;gap:8px;align-items:center;margin:2px 0 8px}.backendAdd input{min-width:0;flex:1;height:44px;border:1px solid var(--line);border-radius:12px;padding:0 12px;background:#fff;color:var(--fg);font-size:14px}.backendAdd button{min-width:70px;min-height:44px;padding:8px 12px}
+.backendAdd{display:flex;gap:8px;align-items:center;margin:2px 0 8px}.backendAdd input{min-width:0;flex:1;height:44px;border:1px solid var(--line);border-radius:12px;padding:0 12px;background:#fff;color:var(--fg);font-size:14px}.backendAdd button{width:70px;flex:0 0 70px;min-height:44px;padding:8px 12px}
 #backendList{display:grid;gap:8px}.backendEntry{border:1px solid #cfe1f2;border-radius:14px;padding:12px 13px;background:#ffffffbf;cursor:pointer;transition:border-color .16s,box-shadow .16s}.backendEntry:hover{border-color:#6454ff;box-shadow:0 0 0 3px #6454ff12}.backendEntry .url{font-size:14px;font-weight:620;word-break:break-all}.backendEntry .meta{font-size:12px;color:var(--muted);margin-top:4px;font-family:ui-monospace,monospace}.backendEntry .remove{font-size:12px;color:var(--red);padding:4px 2px;background:transparent}.backendDot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#9badc1}.backendDot.online{background:#21b66c;box-shadow:0 0 8px #21b66c}.backendDot.offline{background:#d76169;box-shadow:0 0 8px #d76169}.backendDetailHead{padding:9px 0 4px;border-top:1px solid #d8e7f4;margin-top:10px}.backendDetailHead b{font-size:15px;word-break:break-all}.backendGroup{margin-top:12px}.backendGroup h3{font-size:14px;margin:0 0 7px;color:#3d5874}.backendItem{border:1px solid #d4e3f1;border-radius:12px;padding:10px 11px;background:#fff;margin-bottom:7px}.backendItem .count{font:13px ui-monospace,monospace;color:#315f91}.backendItem .pair{font-size:12px;color:#6454ff;margin-top:4px}.backendItem .itemUrl{font:11px ui-monospace,monospace;color:#7188a1;word-break:break-all;margin-top:4px}
+"""
+
+PROBE_SCRIPT = r"""
+<script>
+async function saveProbeUrl() {
+  const input = $("probeUrl");
+  if (!input.reportValidity()) return;
+  try {
+    const reply = await api("save-probe", {url:input.value.trim()});
+    input.value = reply.probe_url; message("测活链接已保存。");
+  } catch (err) { message(err.userMessage || "测活链接保存失败。"); }
+}
+$("saveProbe").onclick = saveProbeUrl;
+</script>
 """
 
 BACKEND_SCRIPT = r"""
@@ -2579,7 +2639,9 @@ async function backendSave() {
 }
 function backendOpen(url, status) {
   backendCurrent = url; $("backendName").textContent = url;
-  $("backendStatus").textContent = status && status.online ? `在线 · ${status.ms} ms` : "正在读取状态";
+  const detailDot = $("backendDetailDot"), detailText = $("backendStatusText");
+  detailDot.className = "backendDot " + (status && status.online ? "online" : "offline");
+  detailText.textContent = status && status.online ? `在线 · ${status.status} · ${status.ms} ms` : "正在读取状态";
   $("backendDetail").hidden = false; $("backendList").hidden = true; backendLoadCatalog();
 }
 function backendClose() { backendCurrent = ""; $("backendDetail").hidden = true; $("backendList").hidden = false; backendJobMessage(""); }
@@ -2680,10 +2742,11 @@ PANEL_FORM = r"""
       <label>并发数<input type="number" inputmode="numeric" id="workers" min="1" max="60" step="1" required></label>
       <label>抖动 / ms<input type="number" inputmode="decimal" id="jitter" min="0" max="60000" step="any" required></label>
     </div>
+    <label class="probe-row"><span>测活链接</span><input type="url" id="probeUrl" required maxlength="8192" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" class="link" id="saveProbe">保存</button></label>
     <label class="switch"><span>直连基准 <small id="host"></small></span><input type="checkbox" role="switch" id="baseline"></label>
     <label class="switch"><span>使用缓存 <small>关闭后清空并重测</small></span><input type="checkbox" role="switch" id="cache"></label>
   </section>
-  <div class="tip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5m0 3.5v.3" stroke-width="2.2"/></svg><p><strong>测入口请关闭 Loon。</strong>保持前台，不要锁屏。</p></div>
+  <div class="tip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5m0 3.5v.3" stroke-width="2.2"/></svg><p><strong>测入口时让 Loon 走 DIRECT 即可。</strong>保持前台，不要锁屏。</p></div>
   <button id="begin" class="primary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke-width="1.3"/></svg>开始检测</button>
   <div class="sheet secondary">
     <button id="view" class="row-link" hidden><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8m-8 4h8m-8 4h5"/></svg>查看本次报告</span></button>
@@ -3062,10 +3125,8 @@ async function begin(retry) {
     window.scrollTo(0,0);
     return;
   }
-  if (remindLoon) {
-    if (!await askTool("已关闭 Loon？","再次检测节点入口前，请先关闭 Loon，恢复直连。","已关闭，继续")) return;
-    values.loonOff = true;
-  }
+  values.probe_url = $("probeUrl").value.trim();
+  if (!$("probeUrl").reportValidity()) return;
   for (const id of ["baseline","cache","remember"]) values[id] = $(id).checked;
   values.source = retry ? "" : $("source").value;
   values.retry = retry;
@@ -3123,6 +3184,7 @@ async function init() {
     if (!initialized) {
       for (const id of ["timeout","workers","jitter"]) $(id).value = data[id];
       for (const id of ["baseline","cache"]) $(id).checked = data[id];
+      $("probeUrl").value = data.probe_url;
       $("host").textContent = data.host;
       $("release").textContent = "v"+data.version;
       initialized = true;
@@ -3671,6 +3733,14 @@ class Panel:
             return {"requested": open_ios_url(url)}
         return {"url": url}
 
+    def save_probe(self, data):
+        value = probe_url_value(data.get("url"))
+        config = read_dict(self.settings)
+        config["probe_url"] = value
+        atomic_write(self.settings, json.dumps(config))
+        self.args.probe_url, self.args.probe_target = value, probe_target(value)
+        return {"saved": True, "probe_url": value}
+
     def backend_action(self, action, data):
         config_path = backend_config_path(self.args.data_dir)
         if action == "backend-list":
@@ -3741,6 +3811,7 @@ class Panel:
                 self.report = report
                 self.args.timeout, self.args.workers = args.timeout, args.workers
                 self.args.jitter, self.args.baseline = args.jitter, args.baseline
+                self.args.probe_url, self.args.probe_target = args.probe_url, args.probe_target
                 self.update(phase="done", interrupted=interrupted, saved=bool(read_dict(self.settings).get("urls")))
         except Cancelled:
             self.update(phase="error", message="已取消，尚未开始检测。已保留输入和上次报告。")
@@ -3768,6 +3839,8 @@ class Panel:
                 or type(data.get("jitter")) not in (float, int)):
             raise ValueError("请填写超时、并发和抖动，并发须为整数。")
         args.workers, args.timeout, args.jitter = data["workers"], data["timeout"], data["jitter"]
+        args.probe_url = probe_url_value(data.get("probe_url", self.args.probe_url))
+        args.probe_target = probe_target(args.probe_url)
         args.baseline = self.baseline if data["baseline"] else "off"
         args.cache = (self.args.cache or 300) if data["cache"] else 0
         saved = configure(args, read_dict(self.settings))
@@ -3793,6 +3866,8 @@ class Panel:
             self.last = time.monotonic()
             if self.closed.is_set():
                 raise ValueError("面板已关闭。")
+            if action == "save-probe":
+                return self.save_probe(data)
             if isinstance(action, str) and action.startswith("backend-"):
                 return self.backend_action(action, data)
             if action == "init":
@@ -3800,7 +3875,7 @@ class Panel:
                 return dict(timeout=args.timeout, workers=args.workers, jitter=args.jitter,
                             baseline=bool(args.baseline), host=self.baseline, cache=bool(args.cache),
                             version=VERSION, state=self.state.copy(), remind=self.remind_loon, hasExits=bool(self.exits),
-                            saved=bool(read_dict(self.settings).get("urls")))
+                            probe_url=args.probe_url, saved=bool(read_dict(self.settings).get("urls")))
             tools = ("exit-start", "exit-status", "get-store", "save-store", "launch-store", "launch-loon")
             if action in ("status", "cancel", "result", *tools) and data.get("job") != self.state["job"]:
                 raise ValueError("另一页面已启动新检测，请刷新。")
@@ -3818,8 +3893,6 @@ class Panel:
             if action == "start":
                 if self.exit_busy():
                     raise ValueError("正在检测出口，请稍后关闭 Loon 再测节点。")
-                if self.remind_loon and data.get("loonOff") is not True:
-                    raise ValueError("重测入口前请先关闭 Loon。")
                 return self.start(data)
             if action == "saved":
                 links = read_dict(self.settings).get("urls", [])
@@ -3976,6 +4049,7 @@ def arguments(argv):
     parser.add_argument("--jitter", type=float, help="两轮允许的最大差值，毫秒（默认 150）")
     parser.add_argument("--cache", type=int, default=300, help="缓存秒数，0 清空并禁用（默认 300）")
     parser.add_argument("--baseline", help="直连 TLS 主机:端口，off 关闭")
+    parser.add_argument("--probe-url", help="测活链接（默认 Cloudflare 204 地址）")
     parser.add_argument("--filter", help="替换默认名称过滤正则，空串禁用")
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "Documents" / "EntryCheck",
                         help="本地数据目录（默认 ~/Documents/EntryCheck）")
@@ -4018,6 +4092,15 @@ def configure(args, config):
             args.baseline = _node_host(endpoint.hostname), endpoint.port
         except ValueError:
             raise ValueError("基准请填写 TLS 主机:端口，或 off。") from None
+    if args.probe_url is None:
+        old_probe = config.get("probe_url", DEFAULT_PROBE_URL)
+        try:
+            args.probe_url = probe_url_value(old_probe)
+        except ValueError:
+            args.probe_url = DEFAULT_PROBE_URL
+    else:
+        args.probe_url = probe_url_value(args.probe_url)
+    args.probe_target = probe_target(args.probe_url)
     rule = args.filter if args.filter is not None else ("" if args.retry else DEFAULT_FILTER)
     try:
         args.pattern = re.compile(rule, re.I) if rule else None
@@ -4074,7 +4157,7 @@ def main(argv=None):
     saved = configure(args, config)
     if args.panel:
         return serve_panel(args, baseline if baseline and baseline != "off" else DEFAULT_BASE)
-    print(f"EntryCheck {VERSION} · 请先关闭 Loon，检测期间不要切出 a-Shell。Ctrl+C 可结束检测并保存进度。")
+    print(f"EntryCheck {VERSION} · 测入口时让 Loon 走 DIRECT，检测期间不要切出 a-Shell。Ctrl+C 可结束检测并保存进度。")
     report, interrupted = run_job(args, saved)
     open_target(folder / "report.html", args)
     return 130 if interrupted else (0 if report["rows"] else 1)
@@ -4097,7 +4180,7 @@ def run_job(args, saved, entries=None, notify=None, cancel=None):
         saved = urls
         print(f"已选择明文保存 {len(saved)} 条订阅，仅限个人设备使用。")
     config = read_dict(settings)
-    config.update(urls=saved, workers=args.workers, timeout=args.timeout)
+    config.update(urls=saved, workers=args.workers, timeout=args.timeout, probe_url=args.probe_url)
     if args.panel:
         config.update(jitter=args.jitter, baseline_enabled=bool(args.baseline))
     atomic_write(settings, json.dumps(config))
@@ -4280,9 +4363,7 @@ def self_test():
                 self.assertTrue(reply["requested"])
                 launch.assert_called_with(url)
             self.assertTrue(panel.request(dict(action="init"))["remind"])
-            with self.assertRaises(ValueError):
-                self.submit(panel)
-            self.assertEqual(self.submit(panel, loonOff=True)["phase"], "done")
+            self.assertEqual(self.submit(panel)["phase"], "done")
 
         def test_ios_jump_failure(self):
             ui = Mock()
@@ -4462,9 +4543,7 @@ def self_test():
             self.assertFalse(list(panel.args.data_dir.iterdir()))
             runs = panel.request(dict(action="exit-status", job=0))["runs"]
             self.assertEqual([r["mode"] for r in runs], ["purity", "media"])
-            with self.assertRaises(ValueError):
-                self.submit(panel)
-            self.assertEqual(self.submit(panel, loonOff=True)["phase"], "done")
+            self.assertEqual(self.submit(panel)["phase"], "done")
             self.assertFalse(panel.request({"action": "init"})["hasExits"])
 
         def test_home_tools_layout(self):
@@ -4480,47 +4559,42 @@ def self_test():
                 self.assertIn('id="openStore"', report)
 
 
+        def test_probe_url_and_backend_slots(self):
+            panel = self.new_panel()
+            self.assertEqual(panel.args.probe_url, DEFAULT_PROBE_URL)
+            self.assertEqual(probe_target(DEFAULT_PROBE_URL), ("cp.cloudflare.com", 80))
+            saved = "https://example.test/generate_204"
+            panel.request({"action": "save-probe", "url": saved})
+            self.assertEqual(read_dict(panel.settings)["probe_url"], saved)
+            self.assertEqual(panel.request({"action": "init"})["probe_url"], saved)
+            path = backend_config_path(panel.args.data_dir)
+            slots = backend_read_config(path, create=True)
+            self.assertEqual(len(slots), 3)
+            self.assertTrue(all("example.com" in value for value in slots))
+            kept = backend_write_config(path, ["https://example.test/one"])
+            self.assertIn("https://example.test/one", kept)
+            self.assertGreaterEqual(len(kept), 3)
+
         def test_backend_fake(self):
-            """本地假后端固定返回 JSON，验证目录解析与在线状态。"""
-            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            """用内存响应模拟后端，验证目录解析与在线状态，不绑定本机端口。"""
             sample_node = "".join(("http://", "placeholder-account", "@", "example.com", ":80#sample"))
             subs_json = json.dumps({"subs": [{"name": "示例条目", "content": sample_node}]},
                                    ensure_ascii=False).encode("utf-8")
-
-            class FakeBackend(BaseHTTPRequestHandler):
-                def log_message(self, *_args):
-                    pass
-
-                def send_body(self, body, content_type="application/json"):
-                    self.send_response(200)
-                    self.send_header("Content-Type", content_type)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_GET(self):
-                    if self.path == "/api/subs":
-                        self.send_body(subs_json)
-                    elif self.path == "/api/collections":
-                        self.send_body(b'{"collections":[]}')
-                    else:
-                        self.send_body(b"ok", "text/plain")
-
-            server = ThreadingHTTPServer(("127.0.0.1", 0), FakeBackend)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            backend = f"http://127.0.0.1:{server.server_port}"
-            try:
+            backend = "http://example.com/backend"
+            replies = {
+                backend: (200, {}, b"ok"),
+                backend + "/api/subs": (200, {}, subs_json),
+                backend + "/api/collections": (200, {}, b'{"collections":[]}'),
+            }
+            def fake_request(url, method="GET", payload=None, timeout=10):
+                return replies[url]
+            with patch(__name__ + ".backend_request", side_effect=fake_request):
                 catalog = backend_catalog(backend, timeout=3)
                 self.assertEqual(catalog["subscriptions"][0]["name"], "示例条目")
                 self.assertEqual(catalog["subscriptions"][0]["count"], 1)
                 status = backend_probe(backend, timeout=3)
                 self.assertTrue(status["online"])
                 self.assertEqual(status["status"], 200)
-            finally:
-                server.shutdown()
-                thread.join(2)
-                server.server_close()
 
         def test_report_controls(self):
             nodes, stats = collect([trojan, hy2, ss, anytls], None)
