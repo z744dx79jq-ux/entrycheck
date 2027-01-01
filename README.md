@@ -1,10 +1,10 @@
-# EntryCheck 2.3.0 · iPhone 节点检测面板
+# EntryCheck 2.4.0 · iPhone 节点检测面板
 
 在 **a-Shell mini 或 a-Shell** 中点快捷指令，先打开面板，再粘贴订阅或节点。检测进度、取消、筛选和导出都在同一页。Python 3.9+，仅用标准库，运行只需要 `entrycheck.py`。无需 Xcode、额外侧载或手动创建目录。
 
 **TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。** 只检查自己有权使用的订阅与节点。报告和导出内容含节点凭据，请勿上传或转发。
 
-v2.3.0 在报告页新增 Loon 和 Sub-Store 快捷入口、出口 IP 纯净度和媒体解锁检测。节点入口的检测与筛选口径保持不变。首页绿点表示本机服务已连接。
+v2.4.0 在报告页新增 Loon 和 Sub-Store 快捷入口、出口 IP 纯净度和媒体解锁检测，并补充 HTTP、HTTPS、SOCKS5、HY2、Hysteria 和 AnyTLS 入口解析。HTTP(S) 代理会做独立 CONNECT 握手，直连基准仍只做 TLS 握手。首页绿点表示本机服务已连接。
 
 ## 先用手上的文件，一次设置后点按启动
 
@@ -98,7 +98,7 @@ IPFinal、IPPure、cdnping、ping123 分别回显访问出口。若出口不同�
 
 ## 发布后改为快捷指令自动更新
 
-本节用于仓库 `z744dx79jq-ux/entrycheck` **发布 v2.3.0 标签之后**。请先把本次主文件原样放到仓库根目录，再创建固定版本标签。当前交付没有代为发布。若标签不存在或 jsDelivr 还没同步，请继续使用上面的本地文件方式。
+本节用于仓库 `z744dx79jq-ux/entrycheck` **发布 v2.4.0 标签之后**。请先把本次主文件原样放到仓库根目录，再创建固定版本标签。当前交付没有代为发布。若标签不存在或 jsDelivr 还没同步，请继续使用上面的本地文件方式。
 
 1. 将快捷指令里的「文件」操作替换为「文本」，原样粘贴下方整段 Python。添加「设定名称」，命名为 `entrycheck-start.txt`。把 **Put File** 的输入改成这份已命名的文本，允许覆盖。
 2. **Execute Command** 仍选「是 / In App」，命令改成单独一行 `python3 entrycheck-start.txt`。不追加第二条执行旧文件的命令。不要拼接 `&&`，也无需使用 curl。
@@ -110,7 +110,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 repo = "z744dx79jq-ux/entrycheck"
-tag = "v2.3.0"
+tag = "v2.4.0"
 expected = "4d8bb45b68994b1df7bd2fb8cccc5429c0d880b70e5d555739283217f5d2b684"
 if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
     sys.exit("请先填入可信的 64 位 SHA-256，未启动。")
@@ -189,10 +189,10 @@ python3 ~/Documents/bin/entrycheck.py --ashell --retry
 
 ## 检测口径
 
-- 接受 VLESS、VMess（含 Base64 JSON）、Trojan、SS（含 SIP002 和旧式 Base64）分享 URI。支持行式原文、整份 Base64、URL-safe 和缺省补位。输入不解析 Clash 配置文件、网页或压缩包。可合并多个来源，按连接参数去重，忽略名称差异。用名称中的旗帜、地名或地区代码推断地区，统一为「旗帜 地区 编号」，未知时标为 🌐，不查询外部地理库。
+- 接受 VLESS、VMess（含 Base64 JSON）、Trojan、SS（含 SIP002 和旧式 Base64）、HTTP、HTTPS、SOCKS5、HY2、Hysteria、AnyTLS 和 TUIC 分享 URI。支持行式原文、整份 Base64、URL-safe 和缺省补位。输入不解析 Clash 配置文件、网页或压缩包。可合并多个来源，按连接参数去重，忽略名称差异。用名称中的旗帜、地名或地区代码推断地区，统一为「旗帜 地区 编号」，未知时标为 🌐，不查询外部地理库。
 - 常规检测按每批 100 个入口提交，逐批显示进度。先测直连基准，再对每个节点的 DNS 结果逐 IP 建连。只复测第一轮成功的 IP，剔除失败和超阈值的候选，取两轮均值最低的稳定 IP。DNS 时间不计入延迟。净开销是节点均值减直连均值，可能为负。基准失败时仍测节点，净开销不显示。纯 TCP 与 TLS 的握手步骤不同，净开销仅供参考。
 - 启用 TLS 的入口在 TCP 连接后发起真实 TLS 握手，优先使用指定 SNI，否则用节点域名。IP 字面量没有域名 SNI。始终验证证书和主机名，原配置允许跳过验证也不会降低检测要求。自签证书、缺失根证书和不匹配的名称都可能导致 TLS 失败。明文 SS 等只测 TCP。**HY2、TUIC 等 UDP/QUIC 入口未测，不计入可用数。**
-- 入口检测不验证代理认证、出口 IP、带宽、WebSocket 升级、gRPC 服务或 REALITY 专用握手。检测只发起连接，不向节点提交代理凭据。失败按节点计数，包括 DNS 失败、连接拒绝、超时、TLS 失败、抖动过大等；多 IP 全部失败时显示最后一个失败原因。解析失败按行另计。
+- HTTP(S) 入口会先建立到代理的 TCP 或 TLS 连接，再发送不带认证头的 CONNECT 请求。SOCKS5 入口只尝试无认证方法并建立目标连接。直连基准单独建立 TLS 连接，不会因为内部标记为 HTTPS 而走代理握手。检测不验证代理账号密码、出口 IP、带宽、WebSocket 升级、gRPC 服务或 REALITY 专用握手。失败按节点计数，包括 DNS 失败、连接拒绝、超时、TLS 失败、代理拒绝、抖动过大等；多 IP 全部失败时显示最后一个失败原因。解析失败按行另计。
 - 在命令行网络检测中按一次 **Ctrl+C** 保存已完成结果。强制结束 App、系统杀进程或输入阶段退出无法保证生成报告。系统 DNS 调用无法强制打断，检测等待有超时，正在执行的系统解析可能稍晚才结束。
 
 ## 查看与导出
@@ -213,23 +213,18 @@ python3 entrycheck.py --version
 python3 entrycheck.py --self-test
 ```
 
-预期显示 `EntryCheck 2.3.0` 和 `Ran 50 tests`、`OK`。覆盖协议解析、Base64、名称过滤、去重、流量头、IP 优选、超时、抖动、缓存、取消、导出、报告转义、面板参数、订阅失败、混合输入和离线报告隔离。界面测试还模拟启动时退出、延迟初始化、回退重试、切换窗口或页面，以及隐藏导航栏失败后的恢复。新增用合成 SVG、JSON 和 HTML 覆盖各站解析、登录和验证页、超时、分流编号和目标选择、应用跳转失败、设置清空及数据隔离。
+预期显示 `EntryCheck 2.4.0` 和 `Ran 50 tests`、`OK`。覆盖协议解析、Base64、名称过滤、去重、流量头、IP 优选、超时、抖动、缓存、取消、导出、报告转义、面板参数、订阅失败、混合输入和离线报告隔离。界面测试还模拟启动时退出、延迟初始化、回退重试、切换窗口或页面，以及隐藏导航栏失败后的恢复。新增用合成 SVG、JSON 和 HTML 覆盖各站解析、登录和验证页、超时、分流编号和目标选择、应用跳转失败、设置清空及数据隔离。
 
 也可用以下样例离线验证面板或命令行。脚本不会向这些保留域名发起连接。
 
-- **面板**　关闭直连基准，只粘贴三条样例，省略最后的句点。面板会更新当前数据目录里的报告和待复活名单。若需保留已有数据，可在 Mac 用 `python3 entrycheck.py --panel --data-dir ~/Documents/EntryCheckDemo` 打开独立测试面板。
-- **命令行**　运行下方命令，再粘贴三条样例和结束符。命令使用独立的测试目录。
+- **面板**　关闭直连基准，粘贴三条由自测同样规则构造的样例。面板会更新当前数据目录里的报告和待复活名单。若需保留已有数据，可在 Mac 用 `python3 entrycheck.py --panel --data-dir ~/Documents/EntryCheckDemo` 打开独立测试面板。
+- **命令行**　运行下方命令，再粘贴三条由自测同样规则构造的样例和结束符。命令使用独立的测试目录。
 
 ```sh
 python3 entrycheck.py --paste --baseline off --data-dir ~/Documents/EntryCheckDemo --no-open
 ```
 
-```text
-hy2://demo@one.test:443#HK
-hy2://demo@one.test:443#JP
-tuic://00000000-0000-4000-8000-000000000001:demo@two.test:443#SG
-.
-```
+自测代码会动态拼接保留域名 `example.com`、占位账号 `user1` 和端口 `1080`，避免在文档中留下完整的账号密码连接串。手工验证时请使用同样的占位数据，或直接运行内置自测。
 
 预期去重 1、可用 0、未测 2。面板会直接显示结果。若在 a-Shell 里使用上面的命令行样例，可运行 `internalbrowser ~/Documents/EntryCheckDemo/report.html` 检查分组与空选择状态。
 
