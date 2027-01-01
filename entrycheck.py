@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 DEFAULT_PROBE_URL = "http://cp.cloudflare.com/generate_204"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
@@ -1350,7 +1350,7 @@ def backend_write_config(path, values):
 
 def backend_request(url, method="GET", payload=None, timeout=10):
     body = None
-    headers = {"Accept": "application/json", "User-Agent": f"EntryCheck/{VERSION}"}
+    headers = {"Accept": "application/json", "User-Agent": f"EntryCheck/{VERSION}", "Cache-Control": "no-cache"}
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -1428,6 +1428,15 @@ def _backend_items(payload, keys):
     return value
 
 
+def backend_target(name):
+    return name if name.endswith(BACKEND_SUFFIX) else name + BACKEND_SUFFIX
+
+
+def backend_download_url(backend, name, kind):
+    path = "/download/collection/" if kind == "组合" else "/download/"
+    return backend + path + quote(name, safe="") + "?target=URI"
+
+
 def _backend_item(item, index, kind, backend):
     if isinstance(item, str):
         name, content, url, count = f"{kind}-{index}", item, "", None
@@ -1439,6 +1448,9 @@ def _backend_item(item, index, kind, backend):
         if not isinstance(content, str):
             content = ""
         url = item.get("url") or item.get("download") or item.get("link") or ""
+        if item.get("source") == "local":
+            # 本地条目没有内嵌内容时交给后端读取，不能误用历史远端地址。
+            url = ""
         count = item.get("count", item.get("nodeCount", item.get("nodes_count")))
         if not isinstance(count, (int, str)):
             count = None
@@ -1450,10 +1462,9 @@ def _backend_item(item, index, kind, backend):
         url = backend + "/" + url.lstrip("/")
     if not url:
         # 与原解析器匹配，请求逐行 URI 或其 Base64 表示。
-        path = "/download/collection/" if kind == "组合" else "/download/"
-        url = backend + path + quote(name, safe="") + "?target=URI"
+        url = backend_download_url(backend, name, kind)
     return {"name": name, "content": content, "url": url, "count": count, "kind": kind,
-            "is_filtered": name.endswith(BACKEND_SUFFIX)}
+            "is_filtered": name.endswith(BACKEND_SUFFIX), "target": backend_target(name)}
 
 
 def backend_catalog(backend, timeout=10, counts=True):
@@ -1476,49 +1487,101 @@ def backend_catalog(backend, timeout=10, counts=True):
                 if item["name"] in names:
                     raise ValueError("同名条目重复，已略过。")
                 if counts and item["count"] is None and item["content"]:
-                    item["count"] = len(collect([item["content"]], None)[0])
+                    nodes, stats = collect([item["content"]], None)
+                    item["count"] = stats["recognized"] if item["is_filtered"] else len(nodes)
                 names.add(item["name"])
                 result[key].append(item)
             except Exception as exc:
                 result["warnings"].append(f"{kind}第 {index} 项 · " + backend_reason(exc))
-        for item in result[key]:
-            item["filtered"] = not item["is_filtered"] and item["name"] + BACKEND_SUFFIX in names
+    # 组合是订阅引用列表。两类来源的逐行结果都存为本地订阅。
+    subscriptions = {item["name"] for item in result["subscriptions"]}
+    for item in result["subscriptions"] + result["collections"]:
+        item["filtered"] = item["target"] in subscriptions
     return result
 
 
 def backend_item_text(item, timeout):
     if item.get("content"):
         return item["content"]
-    status, _, raw = backend_request(item["url"], timeout=max(timeout, 10))
+    return backend_download(item["url"], timeout)
+
+
+def backend_download(url, timeout):
+    status, _, raw = backend_request(url, timeout=max(timeout, 10))
     if not 200 <= status < 300:
         raise ValueError(f"HTTP {status}")
     return raw.decode("utf-8-sig")
 
 
+def backend_filtered_lines(text):
+    """直接勾选筛选版时只还原逐行原文，不测速、不筛选、不去重。"""
+    lines = subscription_lines(text)
+    if not lines:
+        raise ValueError("筛选版没有节点，未写入。")
+    for index, line in enumerate(lines, 1):
+        try:
+            if len(line) > 65536:
+                raise ValueError
+            lines[index - 1] = parse_node(line)["raw"]
+        except (ValueError, OverflowError):
+            raise ValueError(f"筛选版第 {index} 条无法解析，未覆盖原内容。") from None
+    return lines
+
+
 def backend_upload(backend, item, content, timeout):
-    output_name = item["name"] if item["name"].endswith(BACKEND_SUFFIX) else item["name"] + BACKEND_SUFFIX
-    endpoint = "/api/collections" if item["kind"] == "组合" else "/api/subs"
-    payload = {"name": output_name, "content": content, "source_name": item["name"],
-               "kind": item["kind"], "replace": True}
-    backend_json(backend + endpoint, "POST", payload, timeout=max(timeout, 10))
-    return {"source": item["name"], "name": output_name, "kind": item["kind"],
-            "count": sum(bool(line.strip()) for line in content.splitlines())}
+    """Sub-Store 的 POST 只新建，PATCH 会保留未指定的旧字段。"""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("筛选结果为空，未写入。")
+    name = backend_target(item["name"])
+    # 未指明本地来源或仍在合并远端时，下载会对旧 url 调用 split，忽略本次内容。
+    payload = {"name": name, "source": "local", "content": content, "url": "", "mergeSources": ""}
+    if item.get("filtered") or (item["kind"] == "订阅" and item["name"] == name):
+        backend_json(backend + "/api/sub/" + quote(name, safe=""), "PATCH", payload, timeout=max(timeout, 10))
+    else:
+        payload["process"] = []
+        backend_json(backend + "/api/subs", "POST", payload, timeout=max(timeout, 10))
+
+
+def backend_verify(backend, item, lines, timeout):
+    """独立读回保存的内容，并确认实际下载能解析出节点。"""
+    name = item["target"]
+    _, _, result = backend_json(backend + "/api/sub/" + quote(name, safe=""), timeout=max(timeout, 10))
+    saved = result.get("data", result) if isinstance(result, dict) else None
+    if not isinstance(saved, dict) or saved.get("name") != name:
+        raise ValueError("未读到同名筛选版。")
+    if saved.get("source") != "local" or saved.get("mergeSources") in ("remoteFirst", "localFirst"):
+        raise ValueError("读回的订阅未使用独立的本地内容。")
+    content = saved.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("读回的 content 为空或不是文本。")
+    stored = content.strip().splitlines()
+    if stored != lines:
+        raise ValueError(f"读回内容与本次回传不一致（提交 {len(lines)} 条，读回 {len(stored)} 行）。")
+    # 下载时后端可能重写 URI 参数或名称，不能与存储原文逐字比较。
+    downloaded = backend_download(backend_download_url(backend, name, "订阅"), timeout)
+    _, stats = collect([downloaded], None)
+    count = stats["recognized"]
+    if not count:
+        raise ValueError("筛选版下载后可识别节点为 0 条。")
+    return {"source": item["name"], "name": name, "kind": item["kind"], "count": count}
 
 
 def backend_selection(selected):
     """按类型和名称匹配。空选择、缺失选择或同一目标的两份内容均不能触发写入。"""
     if not isinstance(selected, list) or not selected:
         raise ValueError("请先勾选要处理的条目。")
-    keys = set()
+    keys, targets = set(), set()
     for value in selected:
         if not isinstance(value, dict):
             raise ValueError("筛选条目格式有误。")
         kind, name = value.get("kind"), value.get("name")
         if kind not in ("订阅", "组合") or not isinstance(name, str) or not name:
             raise ValueError("筛选条目格式有误。")
+        target = backend_target(name)
+        if target in targets and (kind, name) not in keys:
+            raise ValueError("写入同一筛选版的条目只能勾选其中一个。")
         keys.add((kind, name))
-    if any((kind, name + BACKEND_SUFFIX) in keys for kind, name in keys):
-        raise ValueError("原条目与对应筛选版只能勾选其中一个。")
+        targets.add(target)
     return keys
 
 
@@ -1560,13 +1623,12 @@ def backend_pipeline(backend, args, cancel, notify, selected=None):
                 break
             if not text.strip():
                 raise ValueError("内容为空，未覆盖筛选版。")
+            stage = "解析"
             if item["is_filtered"]:
-                # 用户显式勾选的筛选版保持原文，不再解析或测量。
-                filtered = text
-                total = usable = sum(bool(line.strip()) for line in text.splitlines())
+                lines = backend_filtered_lines(text)
+                total = usable = len(lines)
                 invalid = 0
             else:
-                stage = "解析"
                 nodes, stats = collect([text], getattr(args, "pattern", None))
                 total, invalid = len(nodes), stats["invalid"]
                 if not total:
@@ -1584,18 +1646,26 @@ def backend_pipeline(backend, args, cancel, notify, selected=None):
                     detail = "、".join(f"{reason} {n}" for reason, n in reasons.most_common(3))
                     raise ValueError("无可用条目，未覆盖筛选版。" + detail)
                 usable = len(good)
-                filtered = "".join(line + "\n" for _, line in sorted(good, key=lambda pair: pair[0]))
+                lines = [line for _, line in sorted(good, key=lambda pair: pair[0])]
             stage = "回传"
             report("upload", stage, total, total, usable)
             if cancel.is_set():
                 break
-            uploaded = backend_upload(backend, item, filtered, args.timeout)
+            backend_upload(backend, item, "\n".join(lines), args.timeout)
+            stage = "读回验证"
+            report("verify", stage, total, total, usable)
+            uploaded = backend_verify(backend, item, lines, args.timeout)
             uploads.append(uploaded)
             completed.append({"name": name, "kind": kind, "total": total, "usable": usable,
                               "invalid": invalid, "filtered": uploaded["name"], "direct": item["is_filtered"]})
         except Exception as exc:
             failed += 1
-            warnings.append(f"{kind} · {name} · {stage}失败 · " + backend_reason(exc))
+            reason = backend_reason(exc)
+            if stage == "读回验证":
+                reason += "（后端可能已写入，请刷新核对。）"
+            elif stage in ("读取", "解析") and name.endswith(BACKEND_SUFFIX):
+                reason += "（可勾选原条目重新生成筛选版。）"
+            warnings.append(f"{kind} · {name} · {stage}失败 · " + reason)
             report("error", stage + "失败")
     return {"backend": backend, "results": completed, "uploads": uploads, "warnings": warnings,
             "interrupted": interrupted or cancel.is_set(), "items": len(keys),
@@ -2661,7 +2731,7 @@ BACKEND_TOOLS = r"""
   <div id="backendList"><p class="empty">正在读取后端服务列表。</p></div>
   <section id="backendDetail" hidden>
     <div class="between backendDetailHead"><div><b id="backendName"></b><p id="backendStatus" class="sub"><span id="backendDetailDot" class="backendDot"></span><span id="backendStatusText"></span></p></div><button id="backendBack" class="link">返回列表</button></div>
-    <p class="sub">只处理勾选项，原条目保留。勾选「-筛选版」会原样覆盖同名版本，不再检测。</p>
+    <p class="sub">请手动勾选。原条目保留，订阅和组合的筛选结果都存到订阅列表。同名目标只能选一项，读回并确认能下载后才计为成功。</p>
     <div class="actions"><button id="backendRefresh">刷新条目</button><button id="backendRun" class="primary" disabled>筛选并回传</button></div>
     <p id="backendJobMessage" class="sub" role="status"></p>
     <p id="backendCounts" class="sub"></p>
@@ -2831,23 +2901,19 @@ function backendItemCard(item) {
   const row = el("label",undefined,"backendItem"), top = el("span",undefined,"between");
   const title = el("span",undefined,"h"), pick = el("input");
   pick.type = "checkbox"; pick.className = "backendPick";
-  pick.checked = item.checked ?? !item.is_filtered;
+  pick.checked = false;
   pick.dataset.kind = item.kind; pick.dataset.name = item.name;
+  pick.dataset.target = item.target;
   pick.onchange = () => {
-    item.checked = pick.checked;
-    // 一对条目写到同一个目标，后勾选的生效，避免旧版覆盖刚生成的结果。
-    const suffix = "-筛选版";
-    const paired = item.is_filtered ? item.name.slice(0,-suffix.length) : item.name+suffix;
+    // 原条目、同名组合和已有筛选版可能写入同一订阅，后勾选的生效。
     if (pick.checked) for (const other of document.querySelectorAll("#backendCatalog .backendPick")) {
-      if (other.dataset.kind === item.kind && other.dataset.name === paired && other.checked) {
-        other.checked = false; other.onchange();
-      }
+      if (other !== pick && other.dataset.target === item.target) other.checked = false;
     }
   };
   title.append(pick,el("strong",item.name)); top.append(title);
   top.append(el("span",item.count == null ? "数量未知" : item.count+" 条","count"));
   row.append(top);
-  if (item.is_filtered) row.append(el("span","原样回传，不再检测","pair"));
+  if (item.is_filtered) row.append(el("span","直接回传节点，不再检测","pair"));
   else if (item.filtered) row.append(el("span","已有对应筛选版，回传后更新","pair"));
   return row;
 }
@@ -2906,16 +2972,18 @@ function backendApplyUploads(result) {
     $("backendCatalog").replaceChildren(el("p","可点「刷新条目」查看最新列表。","empty"));
     return;
   }
+  const {subscriptions,collections} = backendCatalogData;
   for (const [index,item] of result.uploads.entries()) {
-    const rows = backendCatalogData[item.kind === "组合" ? "collections" : "subscriptions"];
-    const source = rows.find(r => r.name === item.source);
-    if (source && !source.is_filtered) {
-      source.filtered = true;
-      if (source.count == null) source.count = result.results[index].total;
+    for (const row of [...subscriptions,...collections]) {
+      if (row.target !== item.name) continue;
+      row.filtered = true;
+      if (row.kind === item.kind && row.name === item.source && row.count == null) {
+        row.count = result.results[index].total;
+      }
     }
-    const target = rows.find(r => r.name === item.name);
+    const target = subscriptions.find(r => r.name === item.name);
     if (target) target.count = item.count;
-    else rows.push({name:item.name,kind:item.kind,count:item.count,is_filtered:true});
+    else subscriptions.push({name:item.name,kind:"订阅",target:item.name,count:item.count,is_filtered:true});
   }
   backendRenderCatalog(backendCatalogData);
 }
@@ -2926,7 +2994,7 @@ async function backendPoll(id) {
     if (id !== backendJobId) return;
     const {items,detected,uploaded,failed} = state;
     backendWarnings(state.warnings);
-    $("backendCounts").textContent = `共 ${items} 项 · 已检测 ${detected} · 已回传 ${uploaded} · 失败 ${failed}`;
+    $("backendCounts").textContent = `共 ${items} 项 · 已检测 ${detected} · 回传已验证 ${uploaded} · 失败 ${failed}`;
     const bar = $("backendProgress");
     bar.max = items; bar.value = uploaded + failed; bar.hidden = false;
     if (state.phase === "running") {
@@ -4567,6 +4635,17 @@ def self_test():
     stop = threading.Event()
     panel_url = "http://127.0.0.1:12345/demo"
 
+    def saved_subscription(backend, url, record):
+        """严格区分单条详情和可下载结果，两次 GET 都只使用合成数据。"""
+        name = quote(record["name"], safe="")
+        if url == backend + "/api/sub/" + name:
+            return 200, {}, json.dumps({"status": "success", "data": record}).encode()
+        if url == backend + "/download/" + name + "?target=URI":
+            if record.get("source") != "local" or record.get("mergeSources") in ("localFirst", "remoteFirst"):
+                return 500, {}, b'{"status":"failed","error":{"details":"split"}}'
+            return 200, {}, _b64(record["content"]).encode()
+        raise AssertionError("未预期的请求")
+
     class BrowserUI(_MainUI):
         """模拟两个 WebView 的 UIKit 查询，保留实际的查找、修改、恢复逻辑。"""
         def __init__(self):
@@ -4940,7 +5019,8 @@ def self_test():
                 first, other = catalog["subscriptions"]
                 self.assertEqual((first["count"], other["count"]), (1, 7))
                 self.assertTrue(first["filtered"] and other["is_filtered"])
-                self.assertFalse(catalog["collections"][0]["filtered"])
+                self.assertTrue(catalog["collections"][0]["filtered"])
+                self.assertEqual(catalog["collections"][0]["target"], other["name"])
                 self.assertNotIn("content", first)
                 status = panel.request(dict(action="backend-probe", url=backend))
                 self.assertTrue(status["online"])
@@ -4958,7 +5038,9 @@ def self_test():
             def request(url, method="GET", payload=None, timeout=10):
                 if method == "POST":
                     payloads.append(payload)
-                    return 200, {}, b'{"success":true}'
+                    return 201, {}, b'{"status":"success"}'
+                if payloads:
+                    return saved_subscription(backend, url, payloads[-1])
                 return 200, {}, json.dumps(rows if url.endswith("/subs") else []).encode()
             def measured(*a, **kw):
                 entered.set()
@@ -5000,8 +5082,11 @@ def self_test():
             self.assertEqual(state["warnings"], [])
             self.assertTrue(all(phase == "running" for _, phase, _ in snapshots))
             self.assertEqual([n for step, _, n in snapshots if step == "upload"], list(range(1, 14)))
+            self.assertEqual([n for step, _, n in snapshots if step == "verify"], list(range(1, 14)))
             self.assertEqual([p["name"] for p in payloads], [name + BACKEND_SUFFIX for name in names])
-            self.assertTrue(all(p["replace"] and p["content"] == vless + "\n" for p in payloads))
+            for p in payloads:
+                self.assertEqual(p, dict(name=p["name"], source="local", content=vless, url="",
+                                         mergeSources="", process=[]))
 
         def test_backend_pipeline_selection_and_errors(self):
             """读取、解析、检测和回传出错均继续。筛选版只原样回传，未勾选的条目不处理。"""
@@ -5011,17 +5096,19 @@ def self_test():
                     dict(name="检测错误", content=ss), dict(name="回传错误", content=trojan),
                     dict(name="原条目", content="\n".join([trojan, ss, vless])),
                     dict(name="原条目" + BACKEND_SUFFIX, content="旧内容"),
-                    dict(name="另一条" + BACKEND_SUFFIX, content="原样\n"), dict(name="未选", url="/other")]
+                    dict(name="另一条" + BACKEND_SUFFIX, content=_b64(ss + "\n" + ss)), dict(name="未选", url="/other")]
             names = [row["name"] for row in rows if row["name"] not in ("未选", "原条目" + BACKEND_SUFFIX)]
             selected = [dict(kind="订阅", name=name) for name in names]
             posted, reads, stages = [], [], []
             def request(url, method="GET", payload=None, timeout=10):
-                if method == "POST":
-                    posted.append((url, payload))
-                    if payload["source_name"] == "回传错误":
+                if method in ("POST", "PATCH"):
+                    posted.append((method, url, payload))
+                    if payload["name"] == "回传错误" + BACKEND_SUFFIX:
                         return 200, {}, json.dumps(dict(status="error", message="拒绝写入")).encode()
                     return 200, {}, b'{}'
                 reads.append(url)
+                if posted:
+                    return saved_subscription(backend, url, posted[-1][2])
                 if url.endswith("/bad"):
                     raise RuntimeError("模拟读取失败")
                 if url.endswith("/collections"):
@@ -5035,31 +5122,39 @@ def self_test():
                     patch(__name__ + ".measure", side_effect=measured) as probe, redirect_stdout(StringIO()):
                 result = backend_pipeline(backend, panel.args, threading.Event(),
                                           lambda **state: stages.append(state), selected)
-            self.assertEqual(reads, [backend + path for path in ("/api/subs", "/api/collections", "/bad")])
+            self.assertEqual(reads[:3], [backend + path for path in ("/api/subs", "/api/collections", "/bad")])
+            self.assertEqual(len(reads), 7)
             self.assertEqual(probe.call_count, 5)
             self.assertEqual(result["failed"], 4)
             self.assertEqual([u["name"] for u in result["uploads"]],
                              ["原条目" + BACKEND_SUFFIX, "另一条" + BACKEND_SUFFIX])
             self.assertEqual(len(posted), 3)
-            self.assertEqual(posted[1][1]["content"], vless + "\n" + trojan + "\n")
-            self.assertEqual(posted[2][1]["content"], "原样\n")
-            self.assertTrue(all(url == backend + "/api/subs" for url, _ in posted))
+            self.assertEqual(posted[1][2]["content"], vless + "\n" + trojan)
+            self.assertEqual(posted[2][2]["content"], ss + "\n" + ss)
+            self.assertEqual(posted[0][:2], ("POST", backend + "/api/subs"))
+            for method, url, record in posted[1:]:
+                self.assertEqual((method, url), ("PATCH", backend + "/api/sub/" + quote(record["name"], safe="")))
+                self.assertEqual((record["source"], record["url"], record["mergeSources"]), ("local", "", ""))
+            self.assertEqual([u["count"] for u in result["uploads"]], [2, 2])
             for reason in ("模拟读取失败", "未识别", "超时", "拒绝写入"):
                 self.assertIn(reason, "\n".join(result["warnings"]))
-            self.assertEqual({s["step"] for s in stages}, {"read", "detect", "upload", "error"})
+            self.assertEqual({s["step"] for s in stages}, {"read", "detect", "upload", "verify", "error"})
             self.assertEqual(len(stages[-1]["warnings"]), 4)
             self.assertFalse(result["interrupted"])
 
         def test_backend_collection_without_inline_content(self):
-            """一份目录不可读时，另一份仍可独立筛选。名称中的斜线按单段编码。"""
+            """组合通过下载读取，结果保存为本地订阅。名称中的特殊字符按单段编码。"""
             panel = self.new_panel()
             root = "https://" + sample_host + "/panel"
-            name = "示例/一"
-            calls = []
+            name = "示例 #一"
+            calls, posted = [], []
             def reply(url, method="GET", payload=None, timeout=10):
                 calls.append((method, url))
                 if method == "POST":
+                    posted.append(payload)
                     return 204, {}, b""
+                if posted:
+                    return saved_subscription(root, url, posted[0])
                 if url.endswith("/api/subs"):
                     return 503, {}, b""
                 if url.endswith("/api/collections"):
@@ -5070,9 +5165,12 @@ def self_test():
                     patch(__name__ + ".measure", return_value=dict(status="ok", reason="", ms=12)), \
                     redirect_stdout(StringIO()):
                 result = backend_pipeline(root, panel.args, threading.Event(), None, selected)
+            target = quote(name + BACKEND_SUFFIX, safe="")
             self.assertEqual(calls, [("GET", root + "/api/subs"), ("GET", root + "/api/collections"),
                                      ("GET", root + "/download/collection/" + quote(name, safe="") + "?target=URI"),
-                                     ("POST", root + "/api/collections")])
+                                     ("POST", root + "/api/subs"), ("GET", root + "/api/sub/" + target),
+                                     ("GET", root + "/download/" + target + "?target=URI")])
+            self.assertEqual(posted[0]["content"], vless)
             self.assertIn("503", result["warnings"][0])
             self.assertEqual(result["uploads"][0]["name"], name + BACKEND_SUFFIX)
 
@@ -5082,15 +5180,93 @@ def self_test():
             original = dict(kind="组合", name="示例")
             paired = dict(kind="组合", name="示例" + BACKEND_SUFFIX)
             with patch(__name__ + ".backend_request") as network:
-                for choice in (None, [], [{}], [original, paired]):
+                for choice in (None, [], [{}], [original, paired], [original, dict(paired, kind="订阅")],
+                               [original, dict(original, kind="订阅")]):
                     with self.assertRaises(ValueError):
                         panel.request(dict(action="backend-pipeline", url=url, selected=choice))
                 network.assert_not_called()
             with patch(__name__ + ".backend_json") as send:
                 backend_upload(url, original, vless, 3)
-                self.assertEqual(send.call_args.args[:2], (url + "/api/collections", "POST"))
+                self.assertEqual(send.call_args.args[:2], (url + "/api/subs", "POST"))
                 self.assertEqual(send.call_args.args[2]["name"], paired["name"])
-                self.assertTrue(send.call_args.args[2]["replace"])
+                self.assertEqual(send.call_args.args[2]["source"], "local")
+
+        def test_backend_manual_checkboxes(self):
+            panel = self.new_panel()
+            self.assertEqual(panel.request({"action": "init"})["version"], VERSION)
+            for mobile in (True, False):
+                page = panel_page(mobile)
+                self.assertIn('pick.checked = false;', page)
+                self.assertNotIn("item.checked ??", page)
+                self.assertIn('querySelectorAll("#backendCatalog .backendPick:checked")', page)
+                self.assertIn('$("release").textContent = "v"+data.version', page)
+
+        def test_backend_invalid_filtered_content(self):
+            """坏行和只有空白、注释的筛选版都不能覆盖现有订阅。"""
+            panel = self.new_panel()
+            backend = "https://" + sample_host + "/demo"
+            rows = [dict(name=str(i) + BACKEND_SUFFIX, content=text)
+                    for i, text in enumerate((" \n", "# 注释", vless + "\n坏行", _b64("无效")))]
+            selected = [dict(kind="订阅", name=row["name"]) for row in rows]
+            with patch(__name__ + ".backend_request", side_effect=[
+                    (200, {}, json.dumps(rows).encode()), (200, {}, b'[]')]) as network, \
+                    patch(__name__ + ".run_checks") as checks:
+                result = backend_pipeline(backend, panel.args, threading.Event(), None, selected)
+                self.assertEqual(result["failed"], len(rows))
+                self.assertEqual(result["uploads"], [])
+                self.assertTrue(all("勾选原条目" in warning for warning in result["warnings"]))
+                self.assertEqual(network.call_count, 2)
+                checks.assert_not_called()
+                with self.assertRaises(ValueError):
+                    backend_upload(backend, selected[0], "  ", 1)
+                self.assertEqual(network.call_count, 2)
+
+        def test_backend_verify_failure_continues(self):
+            """写入返回完整正确的 JSON 仍须独立读回。空、旧、错误结果不计数，也不自动重写。"""
+            panel = self.new_panel()
+            backend = "https://" + sample_host + "/demo"
+            cases = ("空内容", "非文本", "错名", "远端", "合并", "旧内容", "详情错误",
+                     "下载失败", "下载空", "下载坏行", "正常")
+            rows = [dict(name=case + BACKEND_SUFFIX, content=vless) for case in cases]
+            selected = [dict(kind="订阅", name=row["name"]) for row in rows]
+            writes, reads, downloads = [], [], []
+            def request(url, method="GET", payload=None, timeout=10):
+                if url.endswith("/api/subs"):
+                    return 200, {}, json.dumps(dict(status="success", data=rows)).encode()
+                if url.endswith("/api/collections"):
+                    return 200, {}, b'[]'
+                if method == "PATCH":
+                    writes.append(payload)
+                    return 200, {}, json.dumps(dict(status="success", data=payload)).encode()
+                record = writes[-1].copy()
+                case = record["name"][:-len(BACKEND_SUFFIX)]
+                if "/api/sub/" in url:
+                    reads.append(case)
+                    if case == "详情错误":
+                        return 200, {}, b'{"status":"failed","error":{"message":"read error"}}'
+                    record.update({"空内容": dict(content="", count=3), "非文本": dict(content=[vless]),
+                                   "错名": dict(name="其他"), "远端": dict(source="remote"),
+                                   "合并": dict(mergeSources="remoteFirst"), "旧内容": dict(content=trojan)
+                                   }.get(case, {}))
+                    return 200, {}, json.dumps(dict(status="success", data=record)).encode()
+                downloads.append(case)
+                if case == "下载失败":
+                    return 500, {}, b""
+                if case in ("下载空", "下载坏行"):
+                    return 200, {}, b"" if case == "下载空" else b'{"error":"split"}'
+                return saved_subscription(backend, url, record)
+            with patch(__name__ + ".backend_request", side_effect=request):
+                job = panel.request(dict(action="backend-pipeline", url=backend, selected=selected))
+                panel.backend_job_thread.join(4)
+                end = panel.request(dict(action="backend-pipeline-status", id=job["id"]))
+            self.assertEqual((end["phase"], end["uploaded"], end["failed"]), ("done", 1, len(rows) - 1))
+            self.assertEqual([w["name"] for w in writes], [row["name"] for row in rows])
+            self.assertEqual(reads, list(cases))
+            self.assertEqual(downloads, list(cases[-4:]))
+            self.assertEqual(end["result"]["uploads"][0]["name"], rows[-1]["name"])
+            self.assertTrue(all("读回验证失败" in warning for warning in end["warnings"]))
+            self.assertTrue(all("可能已写入" in warning for warning in end["warnings"]))
+            self.assertNotIn(vless, json.dumps(end, ensure_ascii=False))
 
         def test_backend_cancel_and_fatal_error(self):
             panel = self.new_panel()
