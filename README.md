@@ -1,50 +1,46 @@
-# EntryCheck 1.0.0 · iOS 节点入口检测
+# EntryCheck 2.0.0 · iPhone 节点检测面板
 
-在 iPhone 的 a-Shell 前台用 Python 3.9+ 检测，结束后打开本地静态 HTML。只需 `entrycheck.py`，使用 Python 标准库，报告模板已内嵌。无需额外侧载、安装依赖或启动本地服务器。
+在 **a-Shell mini 或 a-Shell** 中点快捷指令，先打开面板，再粘贴订阅或节点。检测进度、取消、筛选和导出都在同一页。Python 3.9+，仅用标准库，运行只需要 `entrycheck.py`。无需 Xcode、额外侧载或手动创建目录。
 
-**TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。** 只检查自己有权使用的订阅与节点。检测期间不要锁屏、切出 a-Shell 或切换网络。报告和导出内容含节点凭据，请勿上传或转发。
+**TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。** 只检查自己有权使用的订阅与节点。报告和导出内容含节点凭据，请勿上传或转发。
 
-## 拿到文件后直接运行
+## 先用手上的文件，一次设置后点按启动
 
-1. 安装带 Python 的 a-Shell，在「文件 → 我的 iPhone → a-Shell」内新建 `bin`，把 `entrycheck.py` 放进去。对应路径为 `~/Documents/bin/entrycheck.py`。
-2. 先在 a-Shell 运行前两条命令做离线检查。准备好订阅或节点原文，**手动关闭 Loon**，再运行第三条。
-3. 每行粘贴一个 HTTPS 订阅链接或节点 URI，最后另起一行输入英文句点 `.` 并回车。也可单独粘贴整份 Base64 订阅。直连拉取失败时，先在有网络时备好原文，再关 Loon 用 `--paste` 粘贴。
-4. 等到终端显示「检测结束」，查看静态报告，再**手动开回 Loon**。自动打开失败时使用下方的 `internalbrowser` 命令。
-
-```sh
-python3 ~/Documents/bin/entrycheck.py --version
-python3 ~/Documents/bin/entrycheck.py --self-test
-python3 ~/Documents/bin/entrycheck.py --ashell --paste
-```
-
-若希望下次一键运行，首次用下面的命令粘贴常用订阅。只保存输入的 HTTPS 链接，不保存粘贴的原文为常用订阅。链接可能含访问令牌，选择保存后会以**明文**留在本机。
+1. 安装 a-Shell mini 或完整版。在 iOS「设置 → 通用 → 键盘」关闭「智能标点」。弯引号和长破折号会破坏命令，尤其要保留 `--panel` 与 `--ashell` 前的两个短横线。
+2. 把收到的 `entrycheck.py` 存入 iPhone「文件」。新建快捷指令「入口检测」，添加「文件」操作，选定这个文件。添加 a-Shell mini 的 **Put File**，输入选上一步的文件，允许覆盖。若使用完整版，两个 a-Shell 操作都选完整版。
+3. 加入同一 App 的 **Execute Command（执行指令）**，命令只填下方一行。在「显示更多」中把 **打开应用程序执行命令设为「是 / In App」**，关闭「出错时继续」。后台执行无法可靠显示面板。Put File 与执行指令共用快捷指令目录。
+4. 点运行，以后直接点这条快捷指令即可。第一次出现权限提示时，按需要允许读取选定文件和打开 App。
 
 ```sh
-python3 ~/Documents/bin/entrycheck.py --ashell --paste --remember
+python3 entrycheck.py --ashell --panel
 ```
 
-日常运行及手动重开报告分别用下面两条命令。
+手上已有文件时可以直接用上述方法，无需等待发布。Mac 在文件所在目录运行 `python3 entrycheck.py --panel`，会在默认浏览器打开本机页面。
 
-```sh
-python3 ~/Documents/bin/entrycheck.py --ashell
-internalbrowser ~/Documents/EntryCheck/report.html
-```
+## 在面板中检测
 
-## 快捷指令一键拉取、核验和运行
+1. **先手动关闭 Loon**，点快捷指令。检测期间请留在 a-Shell 的内置浏览器，不要切到 Safari、锁屏或换网络。
+2. 点「从剪贴板粘贴」或长按输入框粘贴。每行一条 HTTPS 链接、节点 URI 或完整 Base64 订阅，可以混合。多份换行的 Base64 之间请留空行。面板输入总量最多 8 MiB。无需输入结束符。
+3. 「填入常用」把保存的链接追加到输入框。只有勾选「明文保存并替换常用链接」才会替换本机链接列表，原文不存为常用链接。订阅地址可能含访问令牌。「删除常用」只清除已保存的链接。
+4. 默认超时 4 秒、并发 30、两轮最大差值 150 ms、开启直连基准。面板自动记住这四项。缓存默认 300 秒，换网络时关闭「使用缓存」可清空缓存并重测。「复测待复活名单」只读上次失败名单，忽略输入框。
+5. 点「开始检测」。页面约每 350 毫秒更新一次，显示拉取状态、批次、已测、待测总数、可用、未测、缓存和失败分类。已测含缓存，待测总数不含 UDP/QUIC 和无效行。点「取消并保留已测结果」可提前生成报告。正在拉取订阅或测量基准时，可能需要等当前网络调用返回。
+6. 报告自动显示。点「返回检测面板」可继续编辑原输入。全部检测完成后，在面板点「结束服务」，再**手动开回 Loon**。即使服务已退出，最近一份静态报告仍保存在本机。
 
-### 发布前待填
+拉取失败会保留输入并标明第几条订阅失败。全部链接失败且没有其他输入时，保留上次报告。部分失败时继续检测其余来源。若关掉 Loon 后无法拉取，请先备好节点原文，再关闭 Loon 回到面板粘贴。
 
-仓库 https://github.com/z744dx79jq-ux/entrycheck ，版本标签 `v1.0.0`，下面的仓库、标签和 SHA-256 已填好，可直接使用。
+### 服务与隐私
 
-在可信的发布机上对最终字节计算 SHA-256。macOS 可运行 `shasum -a 256 entrycheck.py`，取输出开头的 64 位十六进制值。用可信渠道把它填入快捷指令。换行符或编码变化都会改变哈希。升级时同步更换版本标签和预期哈希，不要从同一个未验证的下载响应里取预期值。
+服务仅监听本机回环地址 `127.0.0.1` 的随机端口，使用每次启动独有的随机页面路径。不要分享面板地址。面板不加载第三方资源，运行检测时 Python 会访问你提交的订阅、直连基准和待测入口。服务不监听局域网。面板空闲 15 分钟后自动退出，运行中的检测不受这个计时限制。发生连接中断时先点「重新连接」。服务已退出时重新运行快捷指令，未提交的输入不会恢复。
 
-### 在「快捷指令」里搭建
+iPhone 15 Plus 上的 a-Shell mini 已通过最小验证，内置浏览器可以在前台发起 POST 并读到递增的 Python 工作线程计数。完整面板和报告交互在 Mac 浏览器的手机尺寸下测试。iOS 版本、App 权限及内存限制仍可能影响实际行为。
 
-1. 新建快捷指令「检测入口」。第一步加「显示提醒」，提示自己在开始前关闭 Loon。请先手动关闭，再启动快捷指令。
-2. 添加「文本」，粘贴下面整个拉取脚本，关掉智能引号替换，仓库、版本和哈希已填好。这段文字是快捷指令的启动步骤，不需要在仓库额外发布启动文件。
-3. 添加「设定名称」，把这段文本命名为 `entrycheck-start.txt`。添加 a-Shell 的 **Put File**，文件选上一步结果，允许覆盖。它会把启动文本放在 a-Shell 的快捷指令共享目录中。
-4. 添加 a-Shell 的 **Execute Command**，命令仅填 `python3 entrycheck-start.txt`。在「显示更多」中将「打开 App 执行命令」设为**是 / In App**，关闭「出错时继续」。该操作从共享目录启动。不要再追加第二条启动旧文件的命令。
-5. 运行后保持 a-Shell 在前台。首次没有已保存订阅时会提示输入，也可先按上节保存。检测结束自动打开静态页，之后手动开回 Loon。更新失败会报错并停止，当次不会运行已有版本。若更新时就失败，也请自行恢复 Loon。
+## 发布后改为快捷指令自动更新
+
+本节用于仓库 `z744dx79jq-ux/entrycheck` **发布 v2.0.0 标签之后**。请先把本次主文件原样放到仓库根目录，再创建固定版本标签。当前交付没有代为发布。若标签不存在或 jsDelivr 还没同步，请继续使用上面的本地文件方式。
+
+1. 将快捷指令里的「文件」操作替换为「文本」，原样粘贴下方整段 Python。添加「设定名称」，命名为 `entrycheck-start.txt`。把 **Put File** 的输入改成这份已命名的文本，允许覆盖。
+2. **Execute Command** 仍选「是 / In App」，命令改成单独一行 `python3 entrycheck-start.txt`。不追加第二条执行旧文件的命令。不要拼接 `&&`，也无需使用 curl。
+3. 启动器通过 jsDelivr 下载，自动建目录，核对下载和落盘两次 SHA-256，再原子替换并打开面板。任一步失败都会停止，不执行旧版或半截文件。下载时若需要 Loon，可先保持开启，等面板出现后再关闭，回到 a-Shell 开始检测。
 
 ```python
 import hashlib, os, re, runpy, sys, tempfile, time
@@ -52,16 +48,18 @@ from pathlib import Path
 from urllib.request import urlopen
 
 repo = "z744dx79jq-ux/entrycheck"
-tag = "v1.0.0"
-expected = "bedb5816a800ae84ffc3b8c48efaa044bfd2a3477ed8583169d319f32996e98d"
+tag = "v2.0.0"
+expected = "fd1196650c2f1129ee8327e4f1a913360188f9a2b46d09d0cc8f8d40d83ad6fa"
 if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
-    sys.exit("请先填入 GitHub 仓库和可信的 64 位 SHA-256，未启动。")
+    sys.exit("请先填入可信的 64 位 SHA-256，未启动。")
 
 dst = Path.home() / "Documents" / "bin" / "entrycheck.py"
 url = f"https://cdn.jsdelivr.net/gh/{repo}@{tag}/entrycheck.py?t={int(time.time())}"
 tmp = None
 try:
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_dir():
+        sys.exit("entrycheck.py 是文件夹。请先在「文件」中将该文件夹改名，再重试。")
     with urlopen(url, timeout=30) as response:
         data = response.read(2 * 1024 * 1024 + 1)
     if not data or len(data) > 2 * 1024 * 1024:
@@ -81,17 +79,22 @@ except Exception as exc:
 finally:
     if tmp is not None:
         tmp.unlink(missing_ok=True)
-print("已校验", tag, actual)
-sys.argv = [str(dst), "--ashell"]
+print("已校验", len(data), tag, actual)
+sys.argv = [str(dst), "--ashell", "--panel"]
 runpy.run_path(str(dst), run_name="__main__")
 ```
 
-拉取走 jsDelivr 的 GitHub 路径，固定标签并带时间戳，避免复用旧分支缓存。只有内存和落盘两次哈希都通过才替换文件。失败时保留磁盘上的已有版本供排查，启动步骤直接退出。运行时不依赖 GitHub raw。快捷指令里的启动文本可以保留在共享目录，日常手动运行只需主文件。
+升级时在可信机器上运行 `shasum -a 256 entrycheck.py`，同步替换启动器的标签和预期哈希。换行、编码或内容变化都会改变哈希。请勿直接把下载报错中的实际值当成可信哈希。遇到同名文件夹时，请在「文件 → 我的 iPhone → a-Shell mini → bin」中确认内容并改名，程序不会删除它。
 
-## 参数与本机数据
+## 保留的命令行模式
+
+不带 `--panel` 时沿用 v1 流程。有常用订阅时自动恢复，否则进入终端粘贴模式。每行一项，以单独一行英文句点 `.` 结束。面板与命令行共用数据目录。下列 `~/Documents/bin` 路径对应自动更新安装的位置。
+
+### 参数与本机数据
 
 | 参数 | 用法及默认值 |
 | --- | --- |
+| `--panel` | 打开图形面板。来源、保存和复测都在页面内操作。配合 `--no-open` 时仅打印本机网址。 |
 | `--paste` | 忽略常用链接，进入粘贴模式，以单独一行 `.` 结束。可与显式来源合用。 |
 | `--url URL` | HTTPS 订阅，可重复。优先用粘贴，避免链接出现在命令历史中。 |
 | `--file PATH` | 读 UTF-8 节点原文或 Base64 文件，可重复。`--file -` 从标准输入读。每个下载或文件最多 8 MiB。 |
@@ -104,7 +107,7 @@ runpy.run_path(str(dst), run_name="__main__")
 | `--cache 300` | 本地结果缓存秒数，范围 0–86400。`--cache 0` 清空并禁用本轮缓存。换网络请用 0 重测。 |
 | `--retry` | 只读「待复活」名单并绕过缓存，默认不做名称过滤。不能与新来源或 `--remember` 合用。 |
 | `--data-dir DIR` | 指定独立目录，默认 `~/Documents/EntryCheck`。 |
-| `--ashell` / `--no-open` | 指定 a-Shell 内置浏览器，或只生成报告。桌面端默认用系统浏览器。 |
+| `--ashell` / `--no-open` | 指定 a-Shell 内置浏览器，或关闭自动打开。桌面端默认用系统浏览器。 |
 | `--help` / `--version` / `--self-test` | 查看帮助、版本或运行离线自测。 |
 
 例如，下列命令依次展示低并发检测、自定义过滤及单独复测失败名单。前两条都需要先准备输入。
@@ -119,7 +122,7 @@ python3 ~/Documents/bin/entrycheck.py --ashell --retry
 
 - `report.html` 是最近一次静态报告，包含导出所需的节点凭据。不要放在公开目录。iOS「文件」快速预览可能禁用 JavaScript，请优先用 `internalbrowser`。
 - `待复活.txt` 保存本轮失败节点的原始 URI。常规检测会更新名单，复测会移除已恢复的节点。复测中取消会保留尚未完成的条目。无效行和 UDP 未测节点不进失败名单。
-- `settings.json` 保存超时、并发及主动保存的链接。`--forget` 不清除报告与名单。
+- `settings.json` 保存超时、并发、面板抖动阈值、基准开关及主动保存的链接。`--forget` 不清除报告与名单。
 - `cache.json` 以连接参数摘要为键，存测量时间、IP、延迟及失败原因。缓存包括成功和失败，超时、抖动阈值或版本变更会使对应缓存失效。要彻底移除本机数据，删除整个数据目录并按需清理命令历史与剪贴板。
 
 ## 检测口径
@@ -128,7 +131,7 @@ python3 ~/Documents/bin/entrycheck.py --ashell --retry
 - 常规检测按每批 100 个入口提交，逐批显示进度。先测直连基准，再对每个节点的 DNS 结果逐 IP 建连。只复测第一轮成功的 IP，剔除失败和超阈值的候选，取两轮均值最低的稳定 IP。DNS 时间不计入延迟。净开销是节点均值减直连均值，可能为负。基准失败时仍测节点，净开销不显示。纯 TCP 与 TLS 的握手步骤不同，净开销仅供参考。
 - 启用 TLS 的入口在 TCP 连接后发起真实 TLS 握手，优先使用指定 SNI，否则用节点域名。IP 字面量没有域名 SNI。始终验证证书和主机名，原配置允许跳过验证也不会降低检测要求。自签证书、缺失根证书和不匹配的名称都可能导致 TLS 失败。明文 SS 等只测 TCP。**HY2、TUIC 等 UDP/QUIC 入口未测，不计入可用数。**
 - 不验证代理认证、出口 IP、带宽、WebSocket 升级、gRPC 服务或 REALITY 专用握手。检测只发起连接，不向节点提交代理凭据。失败按节点计数，包括 DNS 失败、连接拒绝、超时、TLS 失败、抖动过大等；多 IP 全部失败时显示最后一个失败原因。解析失败按行另计。
-- 网络检测中按一次 **Ctrl+C** 保存已完成结果。强制结束 App、系统杀进程或输入阶段退出无法保证生成报告。系统 DNS 调用无法强制打断，检测等待有超时，正在执行的系统解析可能稍晚才结束。
+- 在命令行网络检测中按一次 **Ctrl+C** 保存已完成结果。强制结束 App、系统杀进程或输入阶段退出无法保证生成报告。系统 DNS 调用无法强制打断，检测等待有超时，正在执行的系统解析可能稍晚才结束。
 
 ## 查看与导出
 
@@ -137,7 +140,7 @@ python3 ~/Documents/bin/entrycheck.py --ashell --retry
 - 搜索和切换筛选会保留勾选，底栏提示隐藏的已选数。要仅导出当前结果，先点「仅选当前可用」。**复制可用订阅**把勾选项编码为 UTF-8 Base64 分享链接集合，供支持该格式的 Loon 版本导入。**复制失败名单**独立复制全部可复测失败 URI，忽略筛选与勾选。
 - 「导出勾选项」生成可复制文本或文件，支持 Base64、节点原文、Loon 单节点列表、Clash YAML 的 `proxies` 列表（使用 YAML 兼容的 JSON 行内对象）及 sing-box 的 `outbounds`。后两种是配置片段，需合入现有配置。VLESS 等请用支持对应协议的 mihomo 内核。
 - 可用节点会改用最佳 IP，保留原 SNI 和适用的 Host，名称加延迟及检测日期。固定 IP 可能随网络或 CDN 调度变化而失效。建议保留来源，换网络后重测。跨客户端转换以常用 TCP、WS、gRPC 为主，部分插件、指纹、扩展或专有参数不能无损映射。页面会提示已识别的不支持项并跳过，特殊配置优先选原文或 Base64，再在目标客户端核对。
-- 所有交互由本地 JavaScript 完成。页面不会自动读取剪贴板。点「检查剪贴板中的订阅链接」后，若系统授权，会提示回终端填入，页面本身不发起新检测。iOS 可能限制剪贴板或下载，自动复制失败时长按文本框全选复制。
+- 静态报告的交互由本地 JavaScript 完成，报告不会连接面板或自动读取剪贴板。只有单独打开静态文件时才显示「检查剪贴板中的订阅链接」。需要重新检测时请回到面板。iOS 可能限制剪贴板或下载，自动复制失败时长按文本框全选复制。
 
 ## 本地测试
 
@@ -148,9 +151,12 @@ python3 entrycheck.py --version
 python3 entrycheck.py --self-test
 ```
 
-预期显示 `EntryCheck 1.0.0` 和 `Ran 16 tests`、`OK`。覆盖协议解析、Base64、名称过滤、去重、流量头、IP 优选、超时、抖动、缓存、取消、导出与报告转义。
+预期显示 `EntryCheck 2.0.0` 和 `Ran 24 tests`、`OK`。覆盖协议解析、Base64、名称过滤、去重、流量头、IP 优选、超时、抖动、缓存、取消、导出、报告转义、面板参数、订阅失败、混合输入和离线报告隔离。
 
-也可用以下离线样例验证命令行和报告。运行后粘贴下面三条样例和结束符，脚本不会向这些保留域名发起连接。
+也可用以下样例离线验证面板或命令行。脚本不会向这些保留域名发起连接。
+
+- **面板**　关闭直连基准，只粘贴三条样例，省略最后的句点。面板会更新当前数据目录里的报告和待复活名单。若需保留已有数据，可在 Mac 用 `python3 entrycheck.py --panel --data-dir ~/Documents/EntryCheckDemo` 打开独立测试面板。
+- **命令行**　运行下方命令，再粘贴三条样例和结束符。命令使用独立的测试目录。
 
 ```sh
 python3 entrycheck.py --paste --baseline off --data-dir ~/Documents/EntryCheckDemo --no-open
@@ -163,7 +169,9 @@ tuic://00000000-0000-4000-8000-000000000001:demo@two.test:443#SG
 .
 ```
 
-预期去重 1、可用 0、未测 2。在 a-Shell 运行 `internalbrowser ~/Documents/EntryCheckDemo/report.html` 检查分组与空选择状态。
+预期去重 1、可用 0、未测 2。面板会直接显示结果。若在 a-Shell 里使用上面的命令行样例，可运行 `internalbrowser ~/Documents/EntryCheckDemo/report.html` 检查分组与空选择状态。
+
+要重开最近的实际检测报告，在 a-Shell 里运行 `internalbrowser ~/Documents/EntryCheck/report.html`。
 
 ## 格式与运行环境参考
 
