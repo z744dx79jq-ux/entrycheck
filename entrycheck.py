@@ -28,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_BASE = "www.apple.com:443"
@@ -1003,82 +1003,184 @@ HTML = r"""<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>入口检测 · EntryCheck</title>
 <style>
-:root{color-scheme:dark;--fg:#f4f6fc;--muted:#a2a9b8;--line:#30333d;--blue:#74b7ff;--green:#55e4af;--yellow:#ffd16b;--red:#ff827e;--card:#191c24}
+/* 面板与独立报告共享配色。仅使用系统字体和内嵌矢量图。 */
+:root{
+  color-scheme:light;
+  --fg:#15243b;--muted:#60738c;--line:#e6edf5;--blue:#0068d9;--primary:#0875ed;
+  --green:#087c49;--yellow:#9b6900;--red:#cf3843;--card:#fff;--fill:#f0f6ff;--soft:#e7f2ff;
+  --shadow:0 2px 5px #284d7c04,0 9px 30px #365b8c0b;--round:24px;--gutter:18px;
+  --top:env(safe-area-inset-top,0px);--bottom:env(safe-area-inset-bottom,0px)
+}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:#090b10;color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-main,.dock{width:min(100%,780px);margin:auto;padding:0 max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left))}
-main{padding-top:calc(22px + env(safe-area-inset-top));padding-bottom:28px}
-h1,h2,p{margin:0}h1{font-size:33px;letter-spacing:-1px;margin:7px 0 15px}h2{font-size:18px;margin:25px 0 11px}
-.h,.between,.brand,.tools,.actions,.line{display:flex;align-items:center;gap:9px}.between{justify-content:space-between}
-.brand{font-size:13px;font-weight:650;color:var(--green);letter-spacing:.6px}
-small,.sub,.caption,time{color:var(--muted);font-size:13px}.caption{line-height:1.7;margin:12px 0}
-.card,.summary,.group{background:var(--card);border-radius:20px;overflow:hidden}
-.summary{background:linear-gradient(120deg,#14332f,#182435 80%);border:1px solid #27403f;padding:18px}
-.stats{display:grid;grid-template-columns:repeat(3,1fr);margin:0 -8px 14px}
-.stats div{display:flex;flex-direction:column;align-items:center;font-size:13px;color:#c3ccd8}
-.stats div+div{border-left:1px solid #ffffff1f}
-.stats b{font-size:clamp(25px,8.2vw,36px);line-height:1.25;color:white;letter-spacing:-1px}
-.stats div:first-child b,.good{color:var(--green)}.mid{color:var(--yellow)}.bad{color:var(--red)}
-#base{padding-top:12px;border-top:1px solid #ffffff20;font-size:14px}
-summary,button,select,input[type=checkbox]{cursor:pointer}summary{padding:12px 0;color:var(--blue);font-size:14px}
-#breakdown p,#subs p{font-size:13px;color:#c3cbd8;padding:3px 0}
-#subs:not(:empty){margin:10px 0}
-.warn,.empty{padding:14px;border-radius:14px;margin:10px 0;color:var(--yellow);background:#2d261b;font-size:14px}
-.empty{color:#c5ccdc;background:var(--card);padding:30px 18px;text-align:center}
-button,input,select,textarea{font:inherit;color:var(--fg);border:0;border-radius:12px;background:#252933;min-width:0}
-input[type=search],textarea{width:100%;padding:12px;font-size:16px}
-button,select{min-height:42px;padding:7px 12px;font-size:14px;font-weight:550}
-button:active{opacity:.68}button:disabled{opacity:.42;cursor:default}
-input[type=checkbox]{accent-color:var(--green);width:20px;height:20px;flex-shrink:0;margin:0}
-.tools{margin-top:9px;flex-wrap:wrap}.tools select{flex:1}
-label{display:flex;align-items:center;gap:6px;font-size:14px}
-.link{color:var(--blue);background:none;padding:5px 1px}
-#bulk{font-size:13px;color:var(--muted);flex-wrap:wrap;gap:3px;margin-top:4px}
-#bulk .link{min-height:36px;font-size:13px}
-.region{margin:17px 2px 7px;font-weight:650;font-size:15px;display:flex;align-items:center;justify-content:space-between}
-article+article{border-top:1px solid var(--line)}
-.line{gap:0;padding:0 14px 0 4px}.tick{width:40px;align-self:stretch;justify-content:center;flex-shrink:0}
-.node{display:flex;flex:1;align-items:center;justify-content:space-between;text-align:left;background:none;gap:6px;padding:14px 0}
-.node strong{font-size:16px}.meta{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:6px}
-.tag{color:#aecaff;background:#253854;border-radius:6px;padding:2px 6px;font-size:11px;letter-spacing:.25px;font-weight:600}
-.rank{background:#143d34;color:var(--green)}.grey{background:#313540;color:#c3cad7}
-.speed{text-align:right;font-size:17px;white-space:nowrap}.speed small{display:block;font-size:12px;font-weight:400;margin-top:3px}
-.more{padding:0 16px 15px 16px;color:#c5ccdb;font-size:13px}.more p{padding:3px 0}.more button{width:100%;margin-top:9px}
-footer{position:sticky;bottom:0;background:rgba(15,17,24,.97);border-top:1px solid var(--line);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
-.dock{padding-top:10px;padding-bottom:calc(10px + env(safe-area-inset-bottom))}
-.actions{gap:7px}.actions>*{flex:1;padding:8px 5px;font-size:14px}.actions+.actions{margin-top:7px}
-#copyOK{background:#51dcb0;color:#06261e}#export{background:#245b99;color:#fff}
-#count{font-size:13px;margin-bottom:8px;color:#c3ccda}
-#notice{font-size:14px;color:var(--yellow);max-height:19vh;overflow:auto}
-#notice:not(:empty){padding-bottom:9px}
-#manual{padding:12px;background:#1c2330;border-radius:14px;margin-bottom:8px}
-#manual textarea{height:76px;margin-top:6px}#manual a{color:var(--blue);font-size:14px}
 [hidden]{display:none!important}
-@media(max-width:370px){.tools{gap:5px}.tools select{padding:5px;font-size:13px}button{font-size:13px}.actions>*{font-size:13px}.summary{padding:14px}.line{padding-right:9px}.tick{width:32px}.node strong{font-size:14px}.speed{font-size:15px}}
+html{min-height:100%;background:#f1f5fb;scroll-padding:14px 0 180px}
+body{margin:0;min-height:100vh;min-height:100svh;background:linear-gradient(170deg,#e3efff 0,#eff5fd 370px,#f3f6fb 760px);
+  color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
+  font-variant-numeric:tabular-nums;overflow-wrap:anywhere;-webkit-text-size-adjust:100%}
+main,.dock,#resultsTop{width:min(100%,680px);margin:0 auto;padding-inline:max(var(--gutter),env(safe-area-inset-left,0px)) max(var(--gutter),env(safe-area-inset-right,0px))}
+main{padding-top:calc(27px + var(--top));padding-bottom:30px}
+h1,h2,p{margin:0}
+h1{font-size:30px;letter-spacing:-.8px;line-height:1.2;font-weight:750}
+h2{font-size:18px;line-height:1.35;font-weight:650}
+small,.sub,.caption,time{color:var(--muted);font-size:13px}
+.caption{line-height:1.65;margin:14px 3px}
+.h,.between,.brand,.tools,.actions,.line,label,.primary,.row-link,summary{display:flex;align-items:center;gap:8px}
+.between,.row-link,summary{justify-content:space-between}
+.card,.stats>div,.empty,article,.sheet{background:var(--card);border-radius:var(--round);box-shadow:var(--shadow)}
+svg{flex:none;display:block}
+.icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.mark{filter:drop-shadow(0 5px 7px #247bef25)}
+button,input,select,textarea{font:inherit;color:var(--fg);border:0;border-radius:13px;background:var(--fill);min-width:0;margin:0;touch-action:manipulation}
+button,select{min-height:42px;padding:7px 12px;font-size:14px;font-weight:550}
+button,input[type=checkbox],select,summary{cursor:pointer}
+button:disabled{cursor:default;opacity:.46}
+button:enabled:active,summary:active{opacity:.7}
+:focus-visible{outline:3px solid #2483f7;outline-offset:2px}
+input[type=search],textarea{width:100%;padding:12px 14px;font-size:16px;line-height:1.45;appearance:none;-webkit-appearance:none}
+::placeholder{color:#71849d;opacity:1}
+input[type=checkbox]{accent-color:var(--primary);width:20px;height:20px;flex:none}
+.link{color:var(--blue);background:transparent;padding:5px 1px;font-weight:500}
+.primary{width:100%;justify-content:center;background:var(--primary);color:white;min-height:54px;border-radius:17px;
+  font-weight:650;font-size:17px;letter-spacing:.2px;box-shadow:0 6px 15px #1974e52b}
+.primary:disabled{box-shadow:none}
+.warn,.tip,#notice:not(:empty){background:#fff5d9;color:#825508;padding:14px 16px;font-size:14px;border-radius:17px;line-height:1.55}
+.warn{margin:12px 0;white-space:pre-line}
+.empty{color:var(--muted);text-align:center;padding:30px 20px;margin:12px 0}
+summary{list-style:none;font-weight:500;min-height:52px;font-size:14px}
+summary::-webkit-details-marker{display:none}
+summary::after,.row-link::after{content:"";flex:none;width:7px;height:7px;margin:0 3px 0 5px;border:solid #98a8be;border-width:2px 2px 0 0;transform:rotate(45deg)}
+details[open]>summary::after{transform:rotate(135deg)}
+.row-link{background:transparent;text-align:left;border-radius:0;width:100%;min-height:54px;padding:0 2px;font-size:15px;color:var(--fg)}
+.row-link span,.sheet summary span{display:flex;align-items:center;gap:11px}
+.row-link svg,.sheet summary svg,h2 .icon{color:var(--blue)}
+.sheet{padding:0 18px;overflow:hidden}
+.sheet>details,.sheet>.row-link:not([hidden])~.row-link{border-top:1px solid var(--line)}
+/* 报告概览。三项统计分卡，颜色之外保留文字分类。 */
+.report-head{text-align:center;margin:0 0 20px}
+.brand{justify-content:center;font-size:16px;font-weight:700;letter-spacing:-.25px}
+.report-head h1{margin:12px 0 5px;font-size:28px}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+.stats>div{display:flex;align-items:center;flex-direction:column;padding:18px 3px 15px;gap:5px;font-size:13px;font-weight:500;color:var(--muted);border-radius:21px}
+.stats b{color:var(--fg);font-size:clamp(28px,8.6vw,38px);font-weight:700;letter-spacing:-1px;line-height:1.1;overflow-wrap:normal}
+#ok,#available,.good{color:var(--green)}
+#fail,.bad{color:var(--red)}
+#total,#tested{color:var(--blue)}
+.mid{color:var(--yellow)}
+.report-info{margin-top:14px}
+#base{min-height:54px;font-size:15px}
+#base .icon{color:var(--blue)}
+#base b{font-size:16px;text-align:right}
+#subs:not(:empty){border-top:1px solid var(--line);padding:10px 0}
+#subs p,#breakdown p{color:var(--muted);font-size:13px;line-height:1.65;padding:3px 0}
+#breakdown{padding-bottom:13px}
+#brief{font-size:13px;color:var(--muted)}
+.limits{margin:14px 4px 24px}
+.list-heading{font-size:21px;margin:0 2px 12px}
+.filters{padding:14px 14px 4px}
+.searchbox{position:relative}
+.searchbox svg{position:absolute;left:12px;color:#758aa5;pointer-events:none}
+#search{padding:11px 12px 11px 39px}
+.tools{margin-top:10px;flex-wrap:wrap}
+.tools select{flex:1;min-width:90px;padding:6px 7px;color:#304966}
+.tools label{font-weight:500;font-size:14px;min-height:40px;gap:6px}
+#bulk{font-size:13px;color:var(--muted);flex-wrap:wrap;gap:3px;margin:4px 2px 0}
+#bulk .link{min-height:37px;font-size:13px}
+#bulk .h{gap:12px}
+.region{margin:23px 5px 10px;display:flex;justify-content:space-between;align-items:baseline;font-size:17px;font-weight:650}
+.region small{font-weight:450}
+article{border-radius:20px;overflow:hidden}
+article+article{margin-top:9px}
+.line{gap:0;padding:0 16px 0 4px}
+.tick{width:42px;align-self:stretch;justify-content:center;flex:none}
+.tick input{width:21px;height:21px}
+.node{display:flex;flex:1;align-items:center;justify-content:space-between;text-align:left;background:transparent;gap:6px;padding:16px 0}
+.node>span:first-child{min-width:0}
+.node strong{font-size:16px;font-weight:650}
+.meta{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:6px}
+.tag{color:#1263bd;background:#e8f3ff;border-radius:30px;padding:2px 8px;font-size:11px;line-height:1.5;letter-spacing:.1px;font-weight:650}
+.rank{background:#e0f8ed;color:var(--green)}
+.grey{background:#eff2f6;color:#596a82}
+.speed{text-align:right;font-size:17px;font-weight:650;white-space:nowrap;max-width:48%}
+.speed small{display:block;font-size:12px;font-weight:400;margin-top:4px;white-space:normal}
+.more{margin:0 16px;padding:12px 0 16px;color:#536983;border-top:1px solid var(--line);font-size:14px}
+.more p{padding:3px 0}
+.more button{width:100%;margin-top:12px;color:var(--blue)}
+#clip{font-size:14px}
+#version{text-align:center;margin-bottom:0}
+/* 底栏保留完整复制和导出操作，键盘或横屏占用高度时可滚动。 */
+footer{position:sticky;bottom:0;z-index:2;background:rgba(255,255,255,.96);border-top:1px solid #dfebfa;
+  box-shadow:0 -5px 18px #284d7c09;-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+.dock{padding-top:10px;padding-bottom:calc(10px + var(--bottom));max-height:70vh;max-height:70dvh;overflow:auto}
+#count{font-size:13px;text-align:center;color:var(--muted);padding-bottom:8px}
+#notice:not(:empty){padding:9px 12px;margin-bottom:9px;font-size:13px;max-height:16vh;overflow:auto}
+#manual{padding:9px 12px 12px;background:var(--fill);border-radius:15px;margin-bottom:8px}
+#manual textarea{height:75px;background:white;display:block;margin-top:4px}
+#manual a{color:var(--blue);font-size:14px}
+#copyOK{min-height:49px;border-radius:15px;box-shadow:none}
+.exports{margin-top:8px}
+.exports>*{flex:1;min-width:0;font-size:14px;padding:7px 4px}
+#copyFail,#export{background:var(--soft);color:var(--blue)}
+#format{font-weight:500;text-align:center;flex:1.05}
+@media(max-width:370px){
+  :root{--gutter:13px;--round:20px}
+  .stats{gap:8px}.stats>div{border-radius:17px}
+  .tools{gap:5px}.tools select{min-width:78px;padding:4px;font-size:13px}
+  .tools label,.exports>*{font-size:13px}.exports{gap:5px}
+  .line{padding-right:11px}.tick{width:35px}.node strong,.speed{font-size:15px}
+  .filters{padding:11px 10px 4px}.sheet{padding:0 14px}
+  .tag{padding:2px 6px}.speed small{font-size:11px}
+}
+@media(max-height:500px){footer{position:static}.dock{max-height:none}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
 /* PANEL_STYLE */
 </style>
 </head>
 <body>
+<!-- EntryCheck 自绘标志，圆弧上的两个端点代表入口，中心勾表示核验。 -->
+<svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+<defs>
+  <linearGradient id="ocean" x1="0" y1="0" x2=".7" y2="1">
+    <stop stop-color="#48bdff"/><stop offset=".62" stop-color="#1687f8"/><stop offset="1" stop-color="#0960e4"/>
+  </linearGradient>
+  <symbol id="ec-mark" viewBox="0 0 72 72">
+    <path fill="url(#ocean)" d="M36 1C18 1 11 1 5 9C1 14 1 22 1 36S1 58 5 63C11 71 18 71 36 71S61 71 67 63C71 58 71 50 71 36S71 14 67 9C61 1 54 1 36 1Z"/>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke="#fff" stroke-opacity=".79" stroke-width="4" d="M15 39a21 21 0 0 1 31-21M57 33a21 21 0 0 1-31 21"/>
+      <path stroke="#fff" stroke-width="5.4" d="m25 35 8 8 18-19"/>
+    </g>
+    <circle cx="15" cy="39" r="4.3" fill="#fff"/><circle cx="57" cy="33" r="4.3" fill="#cafff2"/>
+  </symbol>
+</defs>
+</svg>
 <!-- PANEL_FORM -->
-<main>
-<div class="between"><div class="brand"><svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true"><path d="M1 12h6l4-9 5 16 4-10 2 3h3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>EntryCheck</div><time id="date"></time></div>
-<h1>节点检测报告</h1>
-<div class="summary">
-<div class="stats"><div><b id="ok">–</b>可用</div><div><b id="fail">–</b>已剔除</div><div><b id="total">–</b>总数</div></div>
-<div class="between" id="base">直连基准 <b id="direct">–</b></div>
+<main id="report">
+<header class="report-head">
+  <div class="brand"><svg class="mark" width="30" height="30" aria-hidden="true"><use href="#ec-mark"/></svg>EntryCheck</div>
+  <h1>节点检测报告</h1>
+  <time id="date"></time>
+</header>
+<div class="stats">
+  <div><b id="ok">–</b>可用</div><div><b id="fail">–</b>已剔除</div><div><b id="total">–</b>总数</div>
 </div>
 <div id="alerts" role="alert"></div>
-<div id="subs"></div>
-<details><summary id="brief">检测详情</summary><div id="breakdown"></div></details>
-<div class="caption">TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。明文入口仅测 TCP，HY2 / TUIC 等 UDP、QUIC 入口未测。</div>
-<h2>节点列表</h2>
-<input id="search" type="search" autocomplete="off" placeholder="搜索地区、节点原名或主机" aria-label="搜索地区、节点原名或主机">
-<div class="tools">
-<select id="proto" aria-label="筛选协议"><option value="">全部协议</option></select>
-<select id="sort" aria-label="组内排序"><option value="ms">延迟升序</option><option value="name">按名称</option><option value="proto">按协议</option></select>
-<label><input id="only" type="checkbox">只看可用</label>
-</div>
-<div id="bulk" class="between"><span id="shown"></span><div class="h"><button class="link" id="choose">仅选当前可用</button><button class="link" id="clear">清空</button></div></div>
+<section class="sheet report-info" aria-label="检测详情">
+  <div class="between" id="base"><span class="h"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-6M5 12h1m6-7v1m6 6h1"/><circle cx="12" cy="14" r="1.6"/></svg>直连基准</span><b id="direct">–</b></div>
+  <div id="subs"></div>
+  <details><summary id="brief">检测详情</summary><div id="breakdown"></div></details>
+</section>
+<p class="caption limits">TCP+TLS 通的是节点入口，不等于代理本身可用。结果只代表当前网络环境。明文入口仅测 TCP，HY2 / TUIC 等 UDP、QUIC 入口未测。</p>
+<h2 class="list-heading">节点列表</h2>
+<section class="card filters" aria-label="搜索与筛选">
+  <label class="searchbox"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/></svg>
+    <input id="search" type="search" autocomplete="off" placeholder="搜索地区、节点原名或主机" aria-label="搜索地区、节点原名或主机">
+  </label>
+  <div class="tools">
+    <select id="proto" aria-label="筛选协议"><option value="">全部协议</option></select>
+    <select id="sort" aria-label="组内排序"><option value="ms">延迟升序</option><option value="name">按名称</option><option value="proto">按协议</option></select>
+    <label><input id="only" type="checkbox">只看可用</label>
+  </div>
+  <div id="bulk" class="between"><span id="shown"></span><div class="h"><button class="link" id="choose">仅选当前可用</button><button class="link" id="clear">清空</button></div></div>
+</section>
 <div id="list"><p class="empty">正在读取本地报告。若一直停在这里，请用 a-Shell 的 internalbrowser 打开，确认已允许 JavaScript。</p></div>
 <p class="caption">推荐按平均延迟与两次差值之和取前 5 名。报告含节点凭据，请勿转发。</p>
 <button class="link" id="clip">检查剪贴板中的订阅链接</button><p class="sub" id="clipHint"></p>
@@ -1091,8 +1193,12 @@ footer{position:sticky;bottom:0;background:rgba(15,17,24,.97);border-top:1px sol
 <textarea readonly id="output" spellcheck="false" aria-label="导出内容，长按全选复制"></textarea>
 </div>
 <p id="count"></p>
-<div class="actions"><button id="copyOK">复制可用订阅</button><button id="copyFail">复制失败名单</button></div>
-<div class="actions"><select id="format" aria-label="导出格式"><option value="base64">Base64</option><option value="raw">节点原文</option><option value="loon">Loon</option><option value="clash">Clash YAML</option><option value="sing">sing-box</option></select><button id="export">导出勾选项</button></div>
+<button id="copyOK" class="primary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="14" rx="3"/><path d="M5 16a2.5 2.5 0 0 1-2.5-2.5v-9A2.5 2.5 0 0 1 5 2h8a2.5 2.5 0 0 1 2.5 2.5"/></svg>复制可用订阅</button>
+<div class="actions exports">
+  <button id="copyFail">复制失败名单</button>
+  <select id="format" aria-label="导出格式"><option value="base64">Base64</option><option value="raw">节点原文</option><option value="loon">Loon</option><option value="clash">Clash YAML</option><option value="sing">sing-box</option></select>
+  <button id="export">导出勾选项</button>
+</div>
 </div></footer>
 <!-- PANEL_END -->
 <script type="application/json" id="data">@@DATA@@</script>
@@ -1332,82 +1438,147 @@ def panel_page():
 
 
 PANEL_STYLE = r"""
-#panel{max-width:600px;padding-top:calc(12px + env(safe-area-inset-top));padding-bottom:calc(30px + env(safe-area-inset-bottom))}
-#panel h1{margin:5px 0 18px;line-height:1.2}
-#panel h2{font-size:17px;margin:0}
-#panel .brand small{font-weight:500;letter-spacing:0}
-#panel .card{padding:5px 16px 12px;margin-bottom:14px}
-#panel .link{min-height:40px}
-#panel fieldset{border:0;margin:0;padding:0;min-width:0}
-#panel .between{flex-wrap:wrap}
-#source{display:block;background:#101218;border-radius:13px;line-height:1.5;min-height:126px;height:18vh;max-height:310px;resize:vertical;margin:2px 0 10px}
-#source::placeholder{color:#8c95a6;opacity:1}
-#panel button,#panel input,#panel textarea{touch-action:manipulation}
-#panel :focus-visible{outline:2px solid var(--green);outline-offset:1px}
-#panel .actions button{display:flex;align-items:center;justify-content:center;gap:6px;background:#282e39;color:#b8d9ff}
-#panel svg{flex:none}
-#saveRow{margin-top:11px;gap:2px}
-#saveRow label{min-height:32px;font-size:13px;color:#c6cbd8;gap:8px}
-#saveRow .link{font-size:13px;color:var(--red);min-height:32px}
-#panel .params{padding:14px 16px 6px}
-#numbers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
-#numbers label{display:block;font-size:13px;color:#c0c7d6}
-#numbers input{display:block;width:100%;text-align:center;font-weight:600;font-size:17px;min-height:44px;margin-top:6px;padding:7px 3px;background:#272c37;border-radius:10px}
+/* 首页和进行中的检测共用居中的品牌区。状态点只表示本机服务状态。 */
+#panel{max-width:586px;padding-top:var(--top);padding-bottom:calc(28px + var(--bottom))}
+.hero{position:relative;text-align:center;padding:30px 0 24px}
+#exit{position:absolute;right:2px;top:6px;min-height:40px;font-size:13px;font-weight:450;color:#547294}
+.hero .mark{width:66px;height:66px;margin:auto}
+.hero h1{margin:10px 0 4px;letter-spacing:-1.35px;font-size:34px;line-height:1.15}
+.service{display:flex;align-items:center;justify-content:center;gap:7px;min-height:22px;font-size:13px;color:#47617e;font-weight:500}
+#heading{display:flex;align-items:center;gap:7px}
+#heading::before{content:"";height:8px;width:8px;border-radius:100%;background:#21b66c;box-shadow:0 0 0 3px #21b66c17}
+#heading[data-state="waiting"]::before{background:#8fa2bb;box-shadow:none}
+#heading[data-state="offline"]::before{background:#e49a13;box-shadow:none}
+#release{font-size:12px;font-weight:450}
+#release:not(:empty)::before{content:"·";margin-right:7px}
+.subtitle{font-size:13px;color:#617895;margin-top:3px}
+#panel fieldset{border:0;padding:0;margin:0;min-width:0}
+#panel .card{padding:19px 20px 6px;margin-bottom:16px}
+#panel h2,#panel h2 label{display:flex;align-items:center;gap:9px;font-size:18px;line-height:1.4;font-weight:650}
+#panel h2 .icon{width:21px;height:21px}
+.title-row{min-height:26px;margin-bottom:15px}
+.title-row small{font-size:12px}
+#erase{font-size:14px;margin:-8px 0}
+#source{display:block;resize:vertical;min-height:90px;height:clamp(100px,12.3vh,138px);border-radius:16px;padding:14px;line-height:1.5}
+.pills{flex-wrap:wrap;gap:10px;margin:12px 0 15px}
+.pills button{display:flex;align-items:center;justify-content:center;gap:6px;color:var(--blue);background:var(--soft);border-radius:30px;padding:7px 15px;font-size:14px;font-weight:550}
+.pills .icon{width:17px;height:17px}
+.switch{justify-content:space-between;font-size:15px;font-weight:500;min-height:51px;border-top:1px solid var(--line);cursor:pointer}
+.switch small{margin-left:6px;font-weight:400;font-size:12px}
+.switch input{-webkit-appearance:none;appearance:none;position:relative;width:48px;height:29px;border-radius:28px;background:#dfe5ee;transition:background .16s}
+.switch input:checked{background:#30c562}
+.switch input::before{content:"";position:absolute;top:2px;left:2px;width:25px;height:25px;border-radius:50%;background:white;box-shadow:0 1px 4px #122b5538;transition:transform .16s}
+.switch input:checked::before{transform:translateX(19px)}
+#forget,#forget svg{color:var(--red)}
+#numbers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px}
+#numbers label{flex-direction:column;gap:1px;justify-content:center;min-width:0;background:var(--fill);border-radius:15px;padding:9px 3px 7px;font-size:13px;color:#546c89}
+#numbers input{width:100%;text-align:center;font-size:21px;line-height:1.35;font-weight:650;background:none;min-height:31px;padding:0;border-radius:7px;-moz-appearance:textfield;appearance:textfield}
+#numbers input::-webkit-inner-spin-button,#numbers input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
 #numbers input:invalid{box-shadow:inset 0 0 0 1px var(--red)}
-#panel .switch{min-height:48px;border-top:1px solid var(--line);justify-content:space-between;flex-wrap:wrap}
-#panel .switch small{margin-left:4px;font-size:12px}
-.switch input{-webkit-appearance:none;appearance:none;width:46px;height:28px;border-radius:16px;background:#474c57;padding:3px}
-.switch input:checked{background:#36bc91}
-.switch input:before{content:"";display:block;border-radius:50%;width:22px;height:22px;background:white;box-shadow:0 1px 3px #0004}
-.switch input:checked:before{transform:translateX(18px)}
-#panel .tip{display:flex;gap:8px;align-items:flex-start;color:#c6cddc;font-size:13px;margin:15px 0}
-.tip svg{color:var(--yellow);margin-top:1px}
-#panel .primary,#cancel,#reconnect{width:100%;min-height:52px;border-radius:16px;font-size:17px;font-weight:650;background:#5ae1b4;color:#05291f}
-#cancel{background:#42272d;color:#ff9d9b;margin-top:20px}
-#panel .footlinks{justify-content:space-evenly;margin-top:5px}
-#panel .footlinks button{font-size:14px}
+.tip{display:flex;align-items:flex-start;gap:10px;margin:0 0 16px;color:#765116;background:#fff5dc}
+.tip .icon{color:#b9770b;margin-top:1px}
+.tip strong{font-weight:650}
+#begin .icon{width:22px;height:22px}
+#panel .secondary{margin-top:20px}
+#panel .secondary summary{font-size:15px;min-height:54px;padding:0 2px}
+.guide{font-size:14px;color:#526782;line-height:1.65;padding:0 2px 17px}
+.guide p+p{margin-top:9px}
 #panel .caption{font-size:12px;text-align:center}
-#live{margin:18px 0}
-#live .stats{margin-top:18px}
-#progress{height:7px;background:#ffffff1f;border-radius:8px;overflow:hidden;margin-top:18px}
-#bar{width:0;height:100%;border-radius:8px;background:var(--green);transition:width .2s}
-#failures{font-size:14px;margin-top:12px;color:#ffd8ae}
-#resultsTop{padding:calc(8px + env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));margin:auto;max-width:780px}
-#resultsTop+main{padding-top:8px}
-#resultsTop .sub{color:var(--green)}
+#reconnect{margin-bottom:18px}
+#panel #live{padding:25px 20px}
+#stage{font-size:17px;font-weight:650}
+#percent{font-size:19px;font-weight:650;color:var(--blue)}
+#live .stats{gap:0;margin:24px -8px 18px}
+#live .stats>div{padding:0;box-shadow:none;border-radius:0}
+#live .stats>div+div{border-left:1px solid var(--line)}
+#progress{height:9px;background:#e6effa;overflow:hidden;border-radius:10px;margin-top:15px}
+#bar{width:0;height:100%;border-radius:inherit;background:var(--primary);transition:width .2s ease-out}
+#counts{text-align:center;padding-top:15px;border-top:1px solid var(--line)}
+#failures:not(:empty){margin-top:10px;font-size:14px;text-align:center;color:#ab5627}
+#cancel{display:flex;align-items:center;justify-content:center;gap:7px;color:#c23441;background:#fff0f0;width:100%;margin-top:21px;min-height:49px;border-radius:15px;font-size:16px}
+#busyHint{font-size:14px;margin:16px 0;text-align:center;color:var(--muted)}
+#resultsTop{padding-top:calc(6px + var(--top));flex-wrap:wrap;gap:3px}
+#resultsTop+#report{padding-top:10px}
+#resultsTop .sub{color:var(--green);font-size:13px}
+#back{gap:3px}
+#back .icon{width:17px;height:17px}
 #reportView #clip,#reportView #clipHint{display:none}
-@media(max-width:360px){#panel .card{padding-left:12px;padding-right:12px}#panel .actions button{font-size:13px}#numbers label{font-size:12px}.switch small{display:block;margin-left:0!important}}
+/* 竖屏预留状态栏和底部手势区，短屏仍可滚动到所有操作。 */
+@media(max-height:960px){
+  .hero{padding:19px 0 17px}.hero .mark{width:56px;height:56px}.hero h1{margin-top:7px;font-size:31px}
+  #panel .card{padding:15px 17px 4px;margin-bottom:13px}
+  .title-row{margin-bottom:11px}
+  #source{height:92px;padding:11px 13px}
+  .pills{margin:10px 0}.pills button{min-height:39px}
+  #numbers{margin-bottom:10px}#numbers label{padding:6px 3px 5px}
+  .switch{min-height:46px}
+  .tip{padding:11px 14px;font-size:13px;margin-bottom:13px}
+  #panel .secondary{margin-top:16px}
+}
+@media(max-height:880px){
+  .hero{padding:14px 0 12px}.hero h1{margin:5px 0 2px}
+  #panel .card{padding-block:12px 2px;margin-bottom:11px}
+  .title-row{margin-bottom:8px}
+  #source{min-height:80px;height:80px}
+  .pills{margin:8px 0}
+  #numbers{margin-bottom:6px}#numbers label{padding:4px 3px 3px}
+  .switch{min-height:44px}
+  .tip{padding-block:9px;margin-bottom:11px}
+  #begin{min-height:50px}
+}
+@media(max-height:820px){
+  .hero{padding:11px 0 9px}.hero .mark{width:50px;height:50px}
+}
+@media(max-width:365px){
+  #panel .card{padding-inline:13px}
+  #panel h2,#panel h2 label{font-size:17px}
+  .pills{gap:7px}.pills button{font-size:13px;padding:7px 10px;gap:4px}
+  .switch{font-size:14px}.switch small{display:block;margin:0}
+  #numbers{gap:7px}#numbers input{font-size:18px}
+  #numbers label{font-size:12px}
+  #resultsTop .sub{font-size:12px}
+  #panel #live{padding:21px 15px}
+  #source{min-height:101px}
+}
 """
 
 PANEL_FORM = r"""
 <main id="panel">
-<div class="between">
-  <div class="brand"><svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true"><path d="M1 12h6l4-9 5 16 4-10 2 3h3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>EntryCheck <small id="release"></small></div>
+<header class="hero">
   <button id="exit" class="link" disabled>结束服务</button>
-</div>
-<h1 id="heading">节点检测</h1>
+  <svg class="mark" viewBox="0 0 72 72" aria-hidden="true"><use href="#ec-mark"/></svg>
+  <h1>EntryCheck</h1>
+  <div class="service"><span id="heading" role="status" data-state="waiting">正在连接</span><small id="release"></small></div>
+  <p class="subtitle">在本机检测节点入口，筛选并导出结果</p>
+</header>
 <div id="message" role="alert" class="warn" hidden></div>
-<button id="reconnect" hidden>重新连接</button>
-<div id="live" class="summary" hidden>
-  <div class="between"><b id="stage" role="status">准备检测</b><small id="percent"></small></div>
+<button id="reconnect" class="primary" hidden>重新连接</button>
+<section id="live" class="card" aria-label="检测进度" hidden>
+  <div class="between"><b id="stage" role="status">准备检测</b><span id="percent"></span></div>
   <div id="progress" role="progressbar" aria-label="检测进度" aria-valuemin="0" aria-valuemax="100"><div id="bar"></div></div>
-  <div class="stats"><div><b id="available">0</b>可用</div><div><b id="tested">0</b>已测</div><div><b id="jobs">0</b>待测总数</div></div>
+  <div class="stats"><div><b id="tested">0</b>已测</div><div><b id="jobs">0</b>待测总数</div><div><b id="available">0</b>可用</div></div>
   <p id="counts" class="sub"></p><p id="failures"></p>
-  <button id="cancel">取消并保留已测结果</button>
-</div>
-<p id="busyHint" class="caption" hidden>请保持 a-Shell 在前台，不要锁屏或切换网络。</p>
+  <button id="cancel"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><rect x="8.5" y="8.5" width="7" height="7" rx="1" fill="currentColor" stroke="none"/></svg>取消并保留已测结果</button>
+</section>
+<p id="busyHint" hidden>请保持 a-Shell 在前台，不要锁屏或切换网络。</p>
 <fieldset id="editor" disabled>
   <section class="card">
-    <div class="between"><h2><label for="source" style="font:inherit">订阅与节点</label></h2><button class="link" id="erase">清空</button></div>
-    <textarea id="source" rows="5" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="粘贴 HTTPS 订阅链接、节点原文或 Base64 订阅&#10;每行一项，可以混合输入"></textarea>
-    <div class="actions">
-      <button id="paste"><svg width="17" height="18" viewBox="0 0 20 22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="8" height="5" rx="2"/><path d="M6 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M6 12h8M6 16h5"/></svg>从剪贴板粘贴</button>
-      <button id="saved"><svg width="16" height="18" viewBox="0 0 18 21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h10a1 1 0 0 1 1 1v16l-6-4-6 4V3a1 1 0 0 1 1-1Z"/></svg>填入常用</button>
+    <div class="between title-row">
+      <h2><label for="source"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 14.5 5-5M8 10l-3.4 3.4a4.3 4.3 0 0 0 6 6L14 16m-4-8 3.4-3.4a4.3 4.3 0 0 1 6 6L16 14"/></svg>订阅与节点</label></h2>
+      <button class="link" id="erase">清空</button>
     </div>
-    <div class="between" id="saveRow"><label><input type="checkbox" id="remember">明文保存并替换常用链接</label><button class="link" id="forget" hidden>删除常用</button></div>
+    <textarea id="source" rows="4" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="粘贴 HTTPS 订阅、节点原文或 Base64&#10;每行一项，支持混合输入"></textarea>
+    <div class="actions pills">
+      <button id="paste"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2.5" width="8" height="5" rx="2"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M8.5 12H16m-7.5 4H14"/></svg>从剪贴板粘贴</button>
+      <button id="saved"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10a2 2 0 0 1 2 2v16l-7-4.5L5 21V5a2 2 0 0 1 2-2Z"/></svg>填入常用</button>
+    </div>
+    <label class="switch" id="saveRow">明文保存并替换常用链接<input type="checkbox" role="switch" id="remember"></label>
   </section>
-  <section class="card params">
-    <div class="between"><h2>检测设置</h2><small>自动记住参数</small></div>
+  <section class="card">
+    <div class="between title-row">
+      <h2><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h8m5 0h5M3 12h3m5 0h10M3 18h10m5 0h3"/><circle cx="13.5" cy="6" r="2.3"/><circle cx="8.5" cy="12" r="2.3"/><circle cx="15.5" cy="18" r="2.3"/></svg>检测设置</h2>
+      <small>自动记住参数</small>
+    </div>
     <div id="numbers">
       <label>超时 / 秒<input type="number" inputmode="decimal" id="timeout" min="0.1" max="60" step="any" required></label>
       <label>并发数<input type="number" inputmode="numeric" id="workers" min="1" max="60" step="1" required></label>
@@ -1416,15 +1587,26 @@ PANEL_FORM = r"""
     <label class="switch"><span>直连基准 <small id="host"></small></span><input type="checkbox" role="switch" id="baseline"></label>
     <label class="switch"><span>使用缓存 <small>关闭后清空并重测</small></span><input type="checkbox" role="switch" id="cache"></label>
   </section>
-  <div class="tip"><svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="9" cy="9" r="8"/><path d="M9 4v6m0 2v2"/></svg>请先关闭 Loon。检测期间不要切出 a-Shell 或锁屏，结束后手动开回 Loon。</div>
-  <button id="begin" class="primary">开始检测</button>
-  <div class="between footlinks"><button id="retry" class="link">复测待复活名单</button><button id="view" class="link" hidden>查看本次报告</button></div>
+  <div class="tip"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 7.5v5m0 3.5v.3" stroke-width="2.2"/></svg><p><strong>请先关闭 Loon。</strong>检测时保持 a-Shell 在前台，不要锁屏。结束后手动开回 Loon。</p></div>
+  <button id="begin" class="primary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke-width="1.3"/></svg>开始检测</button>
+  <div class="sheet secondary">
+    <button id="view" class="row-link" hidden><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8m-8 4h8m-8 4h5"/></svg>查看本次报告</span></button>
+    <button id="retry" class="row-link"><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v5h5M4 10a8 8 0 1 1 1 7"/><path d="M12 8v5l3 2"/></svg>复测待复活名单</span></button>
+    <button id="forget" class="row-link" hidden><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/></svg>删除常用</span></button>
+    <details><summary><span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 4.3 2.7c-1 .5-1.3 1.1-1.3 2.3m0 3v.2"/></svg>检测说明</span></summary>
+      <div class="guide">
+        <p>检测会复测第一轮连通的 IP，保留两轮延迟差不超过抖动阈值的结果。直连基准用于计算净开销。</p>
+        <p>入口连通不代表代理可用。HY2、TUIC 等 UDP / QUIC 入口标为未测。切换网络后，建议关闭缓存重新检测。</p>
+        <p>复测只读取上次失败的节点，忽略输入框。常用链接和报告可能含凭据，请勿转发。</p>
+      </div>
+    </details>
+  </div>
   <p class="caption">仅检测入口连通性，结果只代表当前网络环境。</p>
 </fieldset>
 <noscript>请在 a-Shell 内置浏览器中允许 JavaScript。</noscript>
 </main>
 <div id="reportView" hidden>
-<div id="resultsTop" class="between"><button class="link" id="back">‹ 返回检测面板</button><span class="sub" id="outcome"></span></div>
+<div id="resultsTop" class="between"><button class="link h" id="back"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 4-8 8 8 8" stroke-width="2.4"/></svg>返回检测面板</button><span class="sub" id="outcome"></span></div>
 """
 
 PANEL_SCRIPT = r"""
@@ -1443,12 +1625,17 @@ function showReport(show) {
 function busy(value) {
   $("editor").disabled = $("editor").hidden = $("exit").disabled = value;
   $("live").hidden = $("busyHint").hidden = !value;
-  $("heading").textContent = value ? "正在检测" : "节点检测";
+  $("heading").dataset.state = "ready";
+  $("heading").textContent = value ? "正在检测" : "本机服务就绪";
 }
 function problem(err) {
   message(err.userMessage || "本机连接中断。请保持 a-Shell 在前台并重新连接。若已退出，请重新运行快捷指令。");
   $("reconnect").hidden = !!err.userMessage;
   if (err.userMessage) busy(false);
+  else {
+    $("heading").dataset.state = "offline";
+    $("heading").textContent = "连接中断";
+  }
   window.scrollTo(0,0);
 }
 async function api(action, extra={}) {
@@ -1571,13 +1758,16 @@ $("exit").onclick = async () => {
     await api("close");
     $("editor").hidden = $("exit").hidden = $("reconnect").hidden = true;
     $("source").value = "";
+    $("heading").dataset.state = "waiting";
     $("heading").textContent = "服务已结束";
     message("可以关闭此页。再次检测请重新运行快捷指令。已生成的报告保存在本机。");
   } catch (err) { problem(err); }
 };
 async function init() {
   $("reconnect").hidden = true;
-  message("正在连接本机面板…");
+  $("heading").dataset.state = "waiting";
+  $("heading").textContent = "正在连接";
+  message("");
   try {
     const data = await api("init");
     if (!initialized) {
