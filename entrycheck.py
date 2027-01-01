@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EntryCheck · 在 a-Shell 前台检测订阅入口，离线打开报告。"""
+"""EntryCheck · a-Shell 本机检测面板与独立静态报告。"""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import shlex
 import socket
 import ssl
@@ -27,7 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 BATCH = 100
 MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_BASE = "www.apple.com:443"
@@ -616,7 +617,7 @@ def cache_key(node, args):
     return f"{VERSION}:{args.timeout}:{args.jitter}:{node_key(node)}"
 
 
-def run_checks(nodes, args, cache):
+def run_checks(nodes, args, cache, notify=None, cancel=None):
     from functools import lru_cache
 
     total = len(nodes)
@@ -639,7 +640,8 @@ def run_checks(nodes, args, cache):
     initial_done = done
     batches = (len(jobs) + BATCH - 1) // BATCH
     baseline = {"reason": "未启用" if not args.baseline else "无待测入口"}
-    stop = threading.Event()
+    stop = cancel if cancel is not None else threading.Event()
+    reasons = Counter(r["reason"] for r in results if r and r["status"] == "fail")
     context = lru_cache(maxsize=8)(make_context)
     resolver = None
     work, finished = queue.Queue(), queue.Queue()
@@ -662,18 +664,29 @@ def run_checks(nodes, args, cache):
 
     def progress(batch):
         title = f"批次 {batch}/{batches}" if batches else "无需新连接"
+        if notify:
+            notify(stage=title, done=done, total=total, ok=available, cached=hits,
+                   skipped=initial_done-hits, reasons=dict(reasons))
+            return
         print(f"\r{title}  已测 {done-initial_done}/{len(jobs)}  可用 {available}  缓存 {hits}  未测 {initial_done-hits}",
               end="", flush=True)
 
     try:
+        if stop.is_set():
+            raise Cancelled
         if jobs or (hits and args.baseline):
             resolver = Resolver(max(1, min(len(jobs), args.workers)), stop)
             if args.baseline:
+                if notify:
+                    notify(stage="测量直连基准", done=done, total=total, ok=available, cached=hits,
+                           skipped=initial_done-hits, reasons=dict(reasons))
                 print("正在测直连基准…", flush=True)
                 host, port = args.baseline
                 target = dict(host=host, port=port, proto="https", tls=True, sni=host, network="tcp", alpn=[])
                 baseline = measure(target, resolver, args.timeout, float("inf"), context, stop)
                 print("直连基准", f'{baseline["ms"]:.1f} ms' if "ms" in baseline else baseline["reason"])
+            if stop.is_set():
+                raise Cancelled
             for _ in range(min(len(jobs), args.workers, BATCH)):
                 thread = threading.Thread(target=worker, daemon=True)
                 thread.start()
@@ -689,6 +702,8 @@ def run_checks(nodes, args, cache):
             remaining = len(current)
             last = time.monotonic()
             while remaining:
+                if stop.is_set():
+                    raise Cancelled
                 try:
                     i, value = finished.get(timeout=0.15)
                 except queue.Empty:
@@ -699,11 +714,13 @@ def run_checks(nodes, args, cache):
                     cache[cache_key(nodes[i], args)] = value
                 done += 1
                 available += value["status"] == "ok"
+                if value["status"] == "fail":
+                    reasons[value["reason"]] += 1
                 remaining -= 1
                 if not remaining or time.monotonic() - last > .12:
                     progress(batch)
                     last = time.monotonic()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Cancelled):
         interrupted = True
         stop.set()
         while not finished.empty():
@@ -828,7 +845,50 @@ def paste_lines():
     return rows
 
 
-def get_sources(args, saved):
+def split_input(rows):
+    """分开链接、节点与可换行的 Base64 订阅，避免混合输入时漏掉整份订阅。"""
+    urls, texts, block = [], [], []
+
+    def flush():
+        if not block:
+            return
+        # 先判断每一行能否独立成份。仅凭首行含有协议前缀，无法区分整份与首个分片。
+        if len(block) == 1:
+            texts.append(block[0])
+        else:
+            try:
+                separate = all(re.match(r"(?:vless|vmess|trojan|ss|hy2|hysteria2|tuic)://",
+                                        _base64_text(item).lstrip(), re.I) for item in block)
+            except ValueError:
+                separate = False
+            if not separate:
+                try:
+                    separate = "://" not in _base64_text("".join(block))
+                except ValueError:
+                    separate = True
+            texts.extend(block if separate else ["".join(block)])
+        block.clear()
+
+    for row in rows:
+        line = row.strip().lstrip("\ufeff")
+        if not line or line.startswith(("#", ";", "//")):
+            flush()
+            continue
+        if line.lower().startswith(("https://", "http://")):
+            flush()
+            urls.append(line)
+        elif "://" in line or not re.fullmatch(r"[A-Za-z0-9+/=_-]+", line):
+            flush()
+            texts.append(line)
+        else:
+            if block and block[-1].endswith("=") and not line.startswith("="):
+                flush()
+            block.append(line)
+    flush()
+    return urls, texts
+
+
+def get_sources(args, saved, entries=None, notify=None, cancel=None):
     texts, info, warnings = [], [], []
     if args.retry:
         file = args.data_dir / "待复活.txt"
@@ -843,22 +903,25 @@ def get_sources(args, saved):
         else:
             with Path(file).expanduser().open("rb") as stream:
                 texts.append(read_input(stream))
-    if not (urls or args.file or args.paste):
+    if entries is not None:
+        links, raw = split_input(entries.splitlines())
+        urls.extend(links)
+        texts.extend(raw)
+    elif not (urls or args.file or args.paste):
         urls = saved.copy()
         if urls:
             print(f"使用本地保存的 {len(urls)} 条订阅。更换来源可用 --paste。")
-    if args.paste or not (urls or args.file):
-        raw = []
-        for line in paste_lines():
-            if line.lower().startswith(("https://", "http://")):
-                urls.append(line)
-            else:
-                raw.append(line)
-        if raw:
-            texts.append("\n".join(raw))
+    if entries is None and (args.paste or not (urls or args.file)):
+        links, raw = split_input(paste_lines())
+        urls.extend(links)
+        texts.extend(raw)
     urls = list(dict.fromkeys(urls))
     verified = []
     for index, url in enumerate(urls, 1):
+        if cancel is not None and cancel.is_set():
+            break
+        if notify:
+            notify(stage=f"拉取订阅 {index}/{len(urls)}")
         print(f"拉取订阅 {index}/{len(urls)}…", flush=True)
         try:
             verified.append(safe_url(url))
@@ -874,11 +937,15 @@ def get_sources(args, saved):
             error = failure(e.reason, "tcp") + "，请检查直连网络和证书"
         except (OSError, HTTPException, ValueError, OverflowError):
             error = "请检查 HTTPS 地址和内容格式，需 UTF-8、最多 8 MiB"
-        msg = f"订阅 {index} 拉取失败（{error}）。关闭 Loon 后可能无法直连，可用 --paste 粘贴节点原文。"
+        msg = f"订阅 {index} 拉取失败（{error}）。关闭 Loon 后可能无法直连，可改为粘贴节点原文。"
         print(msg)
         warnings.append(msg)
+        if notify:
+            notify(warnings=warnings.copy())
+    if cancel is not None and cancel.is_set():
+        raise Cancelled
     if not (texts or warnings):
-        raise ValueError("没有输入，请使用 --paste 或 --file 指定节点。")
+        raise ValueError("没有输入，请添加订阅链接或节点原文。")
     return texts, info, warnings, verified
 
 
@@ -988,9 +1055,11 @@ footer{position:sticky;bottom:0;background:rgba(15,17,24,.97);border-top:1px sol
 #manual textarea{height:76px;margin-top:6px}#manual a{color:var(--blue);font-size:14px}
 [hidden]{display:none!important}
 @media(max-width:370px){.tools{gap:5px}.tools select{padding:5px;font-size:13px}button{font-size:13px}.actions>*{font-size:13px}.summary{padding:14px}.line{padding-right:9px}.tick{width:32px}.node strong{font-size:14px}.speed{font-size:15px}}
+/* PANEL_STYLE */
 </style>
 </head>
 <body>
+<!-- PANEL_FORM -->
 <main>
 <div class="between"><div class="brand"><svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true"><path d="M1 12h6l4-9 5 16 4-10 2 3h3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>EntryCheck</div><time id="date"></time></div>
 <h1>节点检测报告</h1>
@@ -1025,6 +1094,7 @@ footer{position:sticky;bottom:0;background:rgba(15,17,24,.97);border-top:1px sol
 <div class="actions"><button id="copyOK">复制可用订阅</button><button id="copyFail">复制失败名单</button></div>
 <div class="actions"><select id="format" aria-label="导出格式"><option value="base64">Base64</option><option value="raw">节点原文</option><option value="loon">Loon</option><option value="clash">Clash YAML</option><option value="sing">sing-box</option></select><button id="export">导出勾选项</button></div>
 </div></footer>
+<!-- PANEL_END -->
 <script type="application/json" id="data">@@DATA@@</script>
 <script>
 "use strict";
@@ -1086,6 +1156,13 @@ async function copy(text, file, note="") {
   }
 }
 function start(d) {
+  closeOutput();
+  for (const id of ["alerts","breakdown","subs","notice","clipHint"]) $(id).replaceChildren();
+  $("proto").length = 1;
+  $("only").checked = false;
+  $("search").value = $("proto").value = "";
+  $("sort").value = "ms";
+  $("format").value = "base64";
   const rows = d.rows, s = d.stats;
   const ok = rows.filter(r => r.status === "ok"), failed = rows.filter(r => r.status === "fail");
   const skipped = rows.length-ok.length-failed.length;
@@ -1198,7 +1275,7 @@ function start(d) {
       for (const r of group) card.append(item(r));
       frag.append(title, card);
     }
-    if (!visible.length) frag.append(el("p",rows.length ? "没有匹配项，请调整筛选条件。" : "没有可列出的节点，请检查输入和过滤规则，或用 --paste 粘贴节点原文。","empty"));
+    if (!visible.length) frag.append(el("p",rows.length ? "没有匹配项，请调整筛选条件。" : "没有可列出的节点，请检查输入和过滤规则，或改为粘贴节点原文。","empty"));
     $("list").replaceChildren(frag);
     count();
   }
@@ -1235,16 +1312,503 @@ function start(d) {
   };
   draw();
 }
-try { start(JSON.parse($("data").textContent)); }
-catch (_) { $("list").textContent = "报告读取失败，请使用 a-Shell 重新生成并在内置浏览器打开。"; }
-</script></body></html>
+if ($("data").textContent) {
+  try { start(JSON.parse($("data").textContent)); }
+  catch (_) { $("list").textContent = "报告读取失败，请使用 a-Shell 重新生成并在内置浏览器打开。"; }
+}
+</script>
+<!-- PANEL_SCRIPT -->
+</body></html>
 """
+
+
+# 静态报告不附带表单、联网权限或回环地址。面板和报告共享列表与导出逻辑。
+def panel_page():
+    return (HTML.replace("default-src 'none';", "default-src 'none'; connect-src 'self'; img-src data:;")
+            .replace("<title>入口检测", '<link rel="icon" href="data:,"><title>节点检测')
+            .replace("/* PANEL_STYLE */", PANEL_STYLE)
+            .replace("<!-- PANEL_FORM -->", PANEL_FORM).replace("<!-- PANEL_END -->", "</div>")
+            .replace("@@DATA@@", "").replace("<!-- PANEL_SCRIPT -->", PANEL_SCRIPT))
+
+
+PANEL_STYLE = r"""
+#panel{max-width:600px;padding-top:calc(12px + env(safe-area-inset-top));padding-bottom:calc(30px + env(safe-area-inset-bottom))}
+#panel h1{margin:5px 0 18px;line-height:1.2}
+#panel h2{font-size:17px;margin:0}
+#panel .brand small{font-weight:500;letter-spacing:0}
+#panel .card{padding:5px 16px 12px;margin-bottom:14px}
+#panel .link{min-height:40px}
+#panel fieldset{border:0;margin:0;padding:0;min-width:0}
+#panel .between{flex-wrap:wrap}
+#source{display:block;background:#101218;border-radius:13px;line-height:1.5;min-height:126px;height:18vh;max-height:310px;resize:vertical;margin:2px 0 10px}
+#source::placeholder{color:#8c95a6;opacity:1}
+#panel button,#panel input,#panel textarea{touch-action:manipulation}
+#panel :focus-visible{outline:2px solid var(--green);outline-offset:1px}
+#panel .actions button{display:flex;align-items:center;justify-content:center;gap:6px;background:#282e39;color:#b8d9ff}
+#panel svg{flex:none}
+#saveRow{margin-top:11px;gap:2px}
+#saveRow label{min-height:32px;font-size:13px;color:#c6cbd8;gap:8px}
+#saveRow .link{font-size:13px;color:var(--red);min-height:32px}
+#panel .params{padding:14px 16px 6px}
+#numbers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
+#numbers label{display:block;font-size:13px;color:#c0c7d6}
+#numbers input{display:block;width:100%;text-align:center;font-weight:600;font-size:17px;min-height:44px;margin-top:6px;padding:7px 3px;background:#272c37;border-radius:10px}
+#numbers input:invalid{box-shadow:inset 0 0 0 1px var(--red)}
+#panel .switch{min-height:48px;border-top:1px solid var(--line);justify-content:space-between;flex-wrap:wrap}
+#panel .switch small{margin-left:4px;font-size:12px}
+.switch input{-webkit-appearance:none;appearance:none;width:46px;height:28px;border-radius:16px;background:#474c57;padding:3px}
+.switch input:checked{background:#36bc91}
+.switch input:before{content:"";display:block;border-radius:50%;width:22px;height:22px;background:white;box-shadow:0 1px 3px #0004}
+.switch input:checked:before{transform:translateX(18px)}
+#panel .tip{display:flex;gap:8px;align-items:flex-start;color:#c6cddc;font-size:13px;margin:15px 0}
+.tip svg{color:var(--yellow);margin-top:1px}
+#panel .primary,#cancel,#reconnect{width:100%;min-height:52px;border-radius:16px;font-size:17px;font-weight:650;background:#5ae1b4;color:#05291f}
+#cancel{background:#42272d;color:#ff9d9b;margin-top:20px}
+#panel .footlinks{justify-content:space-evenly;margin-top:5px}
+#panel .footlinks button{font-size:14px}
+#panel .caption{font-size:12px;text-align:center}
+#live{margin:18px 0}
+#live .stats{margin-top:18px}
+#progress{height:7px;background:#ffffff1f;border-radius:8px;overflow:hidden;margin-top:18px}
+#bar{width:0;height:100%;border-radius:8px;background:var(--green);transition:width .2s}
+#failures{font-size:14px;margin-top:12px;color:#ffd8ae}
+#resultsTop{padding:calc(8px + env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));margin:auto;max-width:780px}
+#resultsTop+main{padding-top:8px}
+#resultsTop .sub{color:var(--green)}
+#reportView #clip,#reportView #clipHint{display:none}
+@media(max-width:360px){#panel .card{padding-left:12px;padding-right:12px}#panel .actions button{font-size:13px}#numbers label{font-size:12px}.switch small{display:block;margin-left:0!important}}
+"""
+
+PANEL_FORM = r"""
+<main id="panel">
+<div class="between">
+  <div class="brand"><svg width="26" height="22" viewBox="0 0 26 22" aria-hidden="true"><path d="M1 12h6l4-9 5 16 4-10 2 3h3" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>EntryCheck <small id="release"></small></div>
+  <button id="exit" class="link" disabled>结束服务</button>
+</div>
+<h1 id="heading">节点检测</h1>
+<div id="message" role="alert" class="warn" hidden></div>
+<button id="reconnect" hidden>重新连接</button>
+<div id="live" class="summary" hidden>
+  <div class="between"><b id="stage" role="status">准备检测</b><small id="percent"></small></div>
+  <div id="progress" role="progressbar" aria-label="检测进度" aria-valuemin="0" aria-valuemax="100"><div id="bar"></div></div>
+  <div class="stats"><div><b id="available">0</b>可用</div><div><b id="tested">0</b>已测</div><div><b id="jobs">0</b>待测总数</div></div>
+  <p id="counts" class="sub"></p><p id="failures"></p>
+  <button id="cancel">取消并保留已测结果</button>
+</div>
+<p id="busyHint" class="caption" hidden>请保持 a-Shell 在前台，不要锁屏或切换网络。</p>
+<fieldset id="editor" disabled>
+  <section class="card">
+    <div class="between"><h2><label for="source" style="font:inherit">订阅与节点</label></h2><button class="link" id="erase">清空</button></div>
+    <textarea id="source" rows="5" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="粘贴 HTTPS 订阅链接、节点原文或 Base64 订阅&#10;每行一项，可以混合输入"></textarea>
+    <div class="actions">
+      <button id="paste"><svg width="17" height="18" viewBox="0 0 20 22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="8" height="5" rx="2"/><path d="M6 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M6 12h8M6 16h5"/></svg>从剪贴板粘贴</button>
+      <button id="saved"><svg width="16" height="18" viewBox="0 0 18 21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h10a1 1 0 0 1 1 1v16l-6-4-6 4V3a1 1 0 0 1 1-1Z"/></svg>填入常用</button>
+    </div>
+    <div class="between" id="saveRow"><label><input type="checkbox" id="remember">明文保存并替换常用链接</label><button class="link" id="forget" hidden>删除常用</button></div>
+  </section>
+  <section class="card params">
+    <div class="between"><h2>检测设置</h2><small>自动记住参数</small></div>
+    <div id="numbers">
+      <label>超时 / 秒<input type="number" inputmode="decimal" id="timeout" min="0.1" max="60" step="any" required></label>
+      <label>并发数<input type="number" inputmode="numeric" id="workers" min="1" max="60" step="1" required></label>
+      <label>抖动 / ms<input type="number" inputmode="decimal" id="jitter" min="0" max="60000" step="any" required></label>
+    </div>
+    <label class="switch"><span>直连基准 <small id="host"></small></span><input type="checkbox" role="switch" id="baseline"></label>
+    <label class="switch"><span>使用缓存 <small>关闭后清空并重测</small></span><input type="checkbox" role="switch" id="cache"></label>
+  </section>
+  <div class="tip"><svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="9" cy="9" r="8"/><path d="M9 4v6m0 2v2"/></svg>请先关闭 Loon。检测期间不要切出 a-Shell 或锁屏，结束后手动开回 Loon。</div>
+  <button id="begin" class="primary">开始检测</button>
+  <div class="between footlinks"><button id="retry" class="link">复测待复活名单</button><button id="view" class="link" hidden>查看本次报告</button></div>
+  <p class="caption">仅检测入口连通性，结果只代表当前网络环境。</p>
+</fieldset>
+<noscript>请在 a-Shell 内置浏览器中允许 JavaScript。</noscript>
+</main>
+<div id="reportView" hidden>
+<div id="resultsTop" class="between"><button class="link" id="back">‹ 返回检测面板</button><span class="sub" id="outcome"></span></div>
+"""
+
+PANEL_SCRIPT = r"""
+<script>
+"use strict";
+let job = 0, stopping = false, initialized = false;
+const message = text => {
+  $("message").textContent = text || "";
+  $("message").hidden = !text;
+};
+function showReport(show) {
+  $("panel").hidden = show;
+  $("reportView").hidden = !show;
+  window.scrollTo(0,0);
+}
+function busy(value) {
+  $("editor").disabled = $("editor").hidden = $("exit").disabled = value;
+  $("live").hidden = $("busyHint").hidden = !value;
+  $("heading").textContent = value ? "正在检测" : "节点检测";
+}
+function problem(err) {
+  message(err.userMessage || "本机连接中断。请保持 a-Shell 在前台并重新连接。若已退出，请重新运行快捷指令。");
+  $("reconnect").hidden = !!err.userMessage;
+  if (err.userMessage) busy(false);
+  window.scrollTo(0,0);
+}
+async function api(action, extra={}) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(),15000);
+  try {
+    const res = await fetch(location.pathname, {method:"POST",cache:"no-store",signal:abort.signal,
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({action,job,...extra})});
+    const result = await res.json();
+    if (!res.ok) throw {userMessage:result.error};
+    return result;
+  } finally { clearTimeout(timer); }
+}
+function appendSource(text) {
+  const box = $("source");
+  if (!text.trim()) { message("没有可粘贴的文本。"); return; }
+  box.value = [box.value.trim(),text.trim()].filter(Boolean).join("\n");
+  box.scrollTop = box.scrollHeight;
+  message("");
+}
+$("paste").onclick = async () => {
+  try { appendSource(await navigator.clipboard.readText()); }
+  catch (_) { message("系统未允许读取剪贴板，请长按输入框并选择粘贴。"); $("source").focus(); }
+};
+$("erase").onclick = () => { $("source").value = ""; message(""); $("source").focus(); };
+$("saved").onclick = async () => {
+  try {
+    const {urls} = await api("saved");
+    if (!urls.length) { message("还没有常用链接。勾选明文保存并开始检测后，可在这里填入。"); return; }
+    const present = new Set($("source").value.split(/\r?\n/).map(s=>s.trim()));
+    const fresh = urls.filter(url=>!present.has(url));
+    if (fresh.length) appendSource(fresh.join("\n"));
+    else message("常用链接已全部填入。");
+  } catch (err) { problem(err); }
+};
+$("forget").onclick = async () => {
+  if (!confirm("删除本机保存的常用订阅链接？输入框和报告会保留。")) return;
+  try {
+    await api("forget");
+    $("forget").hidden = true;
+    $("remember").checked = false;
+    message("已删除常用链接。");
+  } catch (err) { problem(err); }
+};
+function progress(s) {
+  const done = s.done - s.skipped, total = s.total - s.skipped;
+  const percent = total ? Math.floor(100*done/total) : 0;
+  $("available").textContent = s.ok;
+  $("tested").textContent = done;
+  $("jobs").textContent = total;
+  $("percent").textContent = total ? percent+"%" : "";
+  $("bar").style.width = percent+"%";
+  $("progress").setAttribute("aria-valuenow",percent);
+  $("stage").textContent = stopping ? "正在取消并保存…" : s.stage;
+  $("counts").textContent = "未测 "+s.skipped+" · 缓存 "+s.cached+" · 解析失败 "+s.invalid;
+  $("failures").textContent = Object.entries(s.reasons).map(([k,v])=>k+" "+v).join(" · ");
+  message(s.warnings.join(" "));
+}
+async function track(s) {
+  job = s.job;
+  while (s.phase === "running") {
+    progress(s);
+    await new Promise(resolve=>setTimeout(resolve,350));
+    s = await api("status");
+  }
+  if (s.phase === "done") {
+    const d = await api("result");
+    start(d);
+    $("outcome").textContent = (s.interrupted ? "已取消" : "检测结束")+" · 可开回 Loon";
+    $("view").hidden = false;
+    $("remember").checked = false;
+    $("forget").hidden = !s.saved;
+    $("version").textContent = "EntryCheck " + d.version + " · 已保存静态报告";
+    message(d.warnings.join(" "));
+    showReport(true);
+  } else if (s.phase === "error") {
+    message([...s.warnings, s.message].join(" "));
+  }
+  busy(false);
+}
+async function begin(retry) {
+  const values = {};
+  for (const id of ["timeout","workers","jitter"]) {
+    if (!$(id).reportValidity()) return;
+    values[id] = $(id).valueAsNumber;
+  }
+  if (!retry && !$("source").value.trim()) {
+    message("请粘贴订阅链接或节点原文，也可以填入常用链接。");
+    $("source").focus();
+    return;
+  }
+  for (const id of ["baseline","cache","remember"]) values[id] = $(id).checked;
+  values.source = retry ? "" : $("source").value;
+  values.retry = retry;
+  message("");
+  stopping = false;
+  $("reconnect").hidden = true;
+  $("cancel").disabled = true;
+  progress({done:0,skipped:0,total:0,ok:0,stage:"准备输入",cached:0,invalid:0,reasons:{},warnings:[]});
+  busy(true);
+  window.scrollTo(0,0);
+  try {
+    const state = await api("start",values);
+    $("cancel").disabled = false;
+    await track(state);
+  } catch (err) { problem(err); }
+}
+$("cancel").onclick = async () => {
+  stopping = $("cancel").disabled = true;
+  $("stage").textContent = "正在取消并保存…";
+  try { await api("cancel"); }
+  catch (_) { stopping = $("cancel").disabled = false; }
+};
+$("begin").onclick = () => begin(false);
+$("retry").onclick = () => begin(true);
+$("back").onclick = () => { closeOutput(); showReport(false); };
+$("view").onclick = () => showReport(true);
+$("exit").onclick = async () => {
+  try {
+    await api("close");
+    $("editor").hidden = $("exit").hidden = $("reconnect").hidden = true;
+    $("source").value = "";
+    $("heading").textContent = "服务已结束";
+    message("可以关闭此页。再次检测请重新运行快捷指令。已生成的报告保存在本机。");
+  } catch (err) { problem(err); }
+};
+async function init() {
+  $("reconnect").hidden = true;
+  message("正在连接本机面板…");
+  try {
+    const data = await api("init");
+    if (!initialized) {
+      for (const id of ["timeout","workers","jitter"]) $(id).value = data[id];
+      for (const id of ["baseline","cache"]) $(id).checked = data[id];
+      $("host").textContent = data.host;
+      $("release").textContent = "v"+data.version;
+      initialized = true;
+    }
+    $("forget").hidden = !data.saved;
+    message("");
+    stopping = $("cancel").disabled = false;
+    busy(data.state.phase === "running" || data.state.phase === "done");
+    await track(data.state);
+  } catch (err) { problem(err); }
+}
+$("reconnect").onclick = init;
+init();
+</script>
+"""
+
+
+# 本机面板只接受当前随机路径的请求。检测在线程里运行，界面可随时读取快照和取消。
+class Panel:
+    def __init__(self, args, baseline):
+        self.args = args
+        self.baseline = baseline
+        self.settings = args.data_dir / "settings.json"
+        self.lock = threading.RLock()
+        self.closed = threading.Event()
+        self.cancel = threading.Event()
+        self.last = time.monotonic()
+        self.state = dict(phase="idle", job=0)
+        self.report = None
+        self.thread = None
+
+    def update(self, **values):
+        with self.lock:
+            self.state.update(values)
+
+    def run(self, args, saved, entries):
+        try:
+            report, interrupted = run_job(args, saved, entries, self.update, self.cancel)
+            with self.lock:
+                self.report = report
+                self.args.timeout, self.args.workers = args.timeout, args.workers
+                self.args.jitter, self.args.baseline = args.jitter, args.baseline
+                self.update(phase="done", interrupted=interrupted, saved=bool(read_dict(self.settings).get("urls")))
+        except Cancelled:
+            self.update(phase="error", message="已取消，尚未开始检测。已保留输入和上次报告。")
+        except ValueError as exc:
+            self.update(phase="error", message=str(exc))
+        except Exception as exc:
+            self.update(phase="error", message=f"检测未完成（{type(exc).__name__}）。请检查存储空间和输入后重试。")
+        finally:
+            self.last = time.monotonic()
+
+    def start(self, data):
+        args = argparse.Namespace(**vars(self.args))
+        entries = data.get("source", "")
+        if not isinstance(entries, str) or len(entries.encode("utf-8")) > MAX_BYTES:
+            raise ValueError("输入最多 8 MiB，请拆分后再试。")
+        for key in ("retry", "remember", "baseline", "cache"):
+            if type(data.get(key)) is not bool:
+                raise ValueError("请检查面板开关。")
+        args.retry, args.remember = data["retry"], data["remember"]
+        if args.retry:
+            entries, args.remember = "", False
+        elif not entries.strip():
+            raise ValueError("请粘贴节点或订阅，或填入已保存的链接。")
+        if (type(data.get("workers")) is not int or type(data.get("timeout")) not in (float, int)
+                or type(data.get("jitter")) not in (float, int)):
+            raise ValueError("请填写超时、并发和抖动，并发须为整数。")
+        args.workers, args.timeout, args.jitter = data["workers"], data["timeout"], data["jitter"]
+        args.baseline = self.baseline if data["baseline"] else "off"
+        args.cache = (self.args.cache or 300) if data["cache"] else 0
+        saved = configure(args, read_dict(self.settings))
+        self.cancel = threading.Event()
+        self.report = None
+        self.state = dict(job=self.state["job"] + 1, phase="running", stage="准备输入", done=0, total=0,
+                          ok=0, skipped=0, cached=0, invalid=0, reasons={}, warnings=[])
+        self.thread = threading.Thread(target=self.run, args=(args, saved, entries), daemon=True)
+        try:
+            self.thread.start()
+        except RuntimeError:
+            self.thread = None
+            self.update(phase="error", message="无法启动检测线程，请关闭其他任务后重试。")
+        return self.state.copy()
+
+    def request(self, data):
+        if not isinstance(data, dict):
+            raise ValueError("面板数据格式有误。")
+        action = data.get("action")
+        with self.lock:
+            self.last = time.monotonic()
+            if self.closed.is_set():
+                raise ValueError("面板已关闭。")
+            if action == "init":
+                args = self.args
+                return dict(timeout=args.timeout, workers=args.workers, jitter=args.jitter,
+                            baseline=bool(args.baseline), host=self.baseline, cache=bool(args.cache),
+                            version=VERSION, state=self.state.copy(), saved=bool(read_dict(self.settings).get("urls")))
+            if action in ("status", "cancel", "result") and data.get("job") != self.state["job"]:
+                raise ValueError("另一页面已启动新检测，请刷新。")
+            if action == "status":
+                return self.state.copy()
+            if action == "result" and self.report is not None:
+                return self.report
+            if action == "cancel" and self.state["phase"] == "running":
+                self.cancel.set()
+                return {"ok": True}
+            if self.state["phase"] == "running":
+                raise ValueError("已有检测正在进行，请等待完成或先取消。")
+            if action == "start":
+                return self.start(data)
+            if action == "saved":
+                links = read_dict(self.settings).get("urls", [])
+                if not isinstance(links, list) or not all(isinstance(link, str) for link in links):
+                    links = []
+                return {"urls": links}
+            if action == "forget":
+                config = read_dict(self.settings)
+                config.pop("urls", None)
+                atomic_write(self.settings, json.dumps(config))
+            elif action == "close":
+                self.closed.set()
+            elif action != "cancel":
+                raise ValueError("当前没有可读取的检测结果。")
+            return {"ok": True}
+
+
+def serve_panel(args, baseline):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from socketserver import TCPServer
+
+    panel = Panel(args, baseline)
+    path = "/" + secrets.token_urlsafe(24)
+
+    class LocalServer(ThreadingHTTPServer):
+        def server_bind(self):
+            # 直接绑定回环地址，启动面板无需查询本机域名。
+            TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_message(self, *unused):
+            pass
+
+        def reply(self, data, code=200, html=False):
+            raw = (data if html else json.dumps(data, ensure_ascii=False, allow_nan=False,
+                                                separators=(",", ":"))).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except OSError:
+                pass
+
+        def allowed(self):
+            return (self.path == path and self.headers.get("Host") == address and
+                    self.headers.get("Origin", origin) == origin)
+
+        def do_GET(self):
+            if self.allowed():
+                self.reply(panel_page(), html=True)
+            else:
+                self.reply({}, 404)
+
+        def do_POST(self):
+            if not self.allowed() or self.headers.get_content_type() != "application/json":
+                self.reply({}, 403)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 2 * MAX_BYTES:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, RecursionError, OSError):
+                self.reply({"error": "输入过大或格式有误，请分批提交。"}, 400)
+                return
+            try:
+                result = panel.request(data)
+            except (ValueError, OverflowError) as exc:
+                self.reply({"error": str(exc)}, 400)
+            except OSError:
+                self.reply({"error": "无法读写本机数据，请检查存储空间。"}, 500)
+            else:
+                self.reply(result)
+
+    # 浏览器与 Python 都留在 a-Shell 内。空闲退出后，静态报告仍可单独打开。
+    with LocalServer(("127.0.0.1", 0), Handler) as http:
+        http.daemon_threads = False
+        address = f"127.0.0.1:{http.server_port}"
+        origin = "http://" + address
+        print(f"EntryCheck {VERSION} · 仅本机访问。面板空闲 15 分钟后退出，Ctrl+C 可结束。")
+        # 先让服务响应，再打开内置浏览器，避免等待首屏加载时互相阻塞。
+        server = threading.Thread(target=http.serve_forever, args=(.2,), daemon=True)
+        server.start()
+        try:
+            open_target(origin + path, args)
+            while not panel.closed.wait(.5):
+                with panel.lock:
+                    if panel.state["phase"] != "running" and time.monotonic() - panel.last > 900:
+                        panel.closed.set()
+        except KeyboardInterrupt:
+            print("正在关闭面板并保存进度。")
+        finally:
+            with panel.lock:
+                panel.closed.set()
+                panel.cancel.set()
+            http.shutdown()
+            server.join()
+            if panel.thread:
+                panel.thread.join()
+    print("面板已关闭。")
+    return 0
 
 
 def arguments(argv):
     parser = argparse.ArgumentParser(description="EntryCheck · 订阅入口检测和离线报告")
     parser.add_argument("--version", action="version", version="EntryCheck " + VERSION)
     parser.add_argument("--self-test", action="store_true", help="运行内置离线自测，不访问网络")
+    parser.add_argument("--panel", action="store_true", help="打开本机图形面板，填写来源后开始检测")
     parser.add_argument("--url", action="append", default=[], help="HTTPS 订阅，可重复")
     parser.add_argument("--file", action="append", default=[], help="节点文件，可重复，- 表示标准输入")
     parser.add_argument("--paste", action="store_true", help="交互粘贴，单独输入 . 结束")
@@ -1253,15 +1817,17 @@ def arguments(argv):
     parser.add_argument("--retry", action="store_true", help="仅复测待复活名单，不读缓存")
     parser.add_argument("--timeout", type=float, help="DNS 或每轮连接超时秒数（默认 4）")
     parser.add_argument("-j", "--workers", type=int, help="同时检测节点数（默认 30）")
-    parser.add_argument("--jitter", type=float, default=150, help="两轮允许的最大差值，毫秒（默认 150）")
+    parser.add_argument("--jitter", type=float, help="两轮允许的最大差值，毫秒（默认 150）")
     parser.add_argument("--cache", type=int, default=300, help="缓存秒数，0 清空并禁用（默认 300）")
-    parser.add_argument("--baseline", default=DEFAULT_BASE, help="直连 TLS 主机:端口，off 关闭")
+    parser.add_argument("--baseline", help="直连 TLS 主机:端口，off 关闭")
     parser.add_argument("--filter", help="替换默认名称过滤正则，空串禁用")
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "Documents" / "EntryCheck",
                         help="本地数据目录（默认 ~/Documents/EntryCheck）")
     parser.add_argument("--no-open", action="store_true", help="生成后不自动打开")
     parser.add_argument("--ashell", action="store_true", help="显式用 a-Shell 的 internalbrowser 打开")
     args = parser.parse_args(argv)
+    if args.panel and (args.url or args.file or args.paste or args.remember or args.retry or args.forget):
+        parser.error("--panel 时请在面板中填写来源、管理订阅或复测")
     if args.retry and (args.url or args.file or args.paste or args.remember):
         parser.error("--retry 仅允许使用待复活名单")
     args.data_dir = args.data_dir.expanduser().resolve()
@@ -1269,6 +1835,11 @@ def arguments(argv):
 
 
 def configure(args, config):
+    if args.jitter is None:
+        old = config.get("jitter")
+        args.jitter = old if args.panel and type(old) in (float, int) and 0 <= old <= 60000 else 150
+    if args.baseline is None:
+        args.baseline = "off" if args.panel and config.get("baseline_enabled") is False else DEFAULT_BASE
     for key, default, kind in (("timeout", 4.0, (float, int)), ("workers", 30, (int,))):
         if getattr(args, key) is None:
             old = config.get(key)
@@ -1280,6 +1851,7 @@ def configure(args, config):
     args.timeout = float(args.timeout)
     if not 0 <= args.jitter <= 60000 or not 0 <= args.cache <= 86400:
         raise ValueError("抖动阈值范围是 0–60000 毫秒，缓存范围是 0–86400 秒。")
+    args.jitter = float(args.jitter)
     if args.baseline == "off":
         args.baseline = None
     else:
@@ -1299,16 +1871,17 @@ def configure(args, config):
     return saved if isinstance(saved, list) and all(isinstance(v, str) for v in saved) else []
 
 
-def open_report(path, args):
-    command = "internalbrowser " + shlex.quote(str(path))
-    print("静态报告", path, "\na-Shell 打开命令", command)
+def open_target(target, args):
+    command = "internalbrowser " + shlex.quote(str(target))
+    print("静态报告" if isinstance(target, Path) else "本机面板", target, flush=True)
     if args.no_open:
         return
+    print("a-Shell 打开命令", command, flush=True)
     try:
-        if args.ashell or sys.platform == "ios" or "/mobile/" in str(path) or "SHORTCUTS" in os.environ:
+        if args.ashell or sys.platform == "ios" or "/mobile/" in str(args.data_dir) or "SHORTCUTS" in os.environ:
             try:
                 import subprocess
-                if subprocess.run(["internalbrowser", str(path)]).returncode == 0:
+                if subprocess.run(["internalbrowser", str(target)]).returncode == 0:
                     return
             except (OSError, ImportError, NotImplementedError, AttributeError):
                 pass
@@ -1316,11 +1889,11 @@ def open_report(path, args):
                 return
         else:
             import webbrowser
-            if webbrowser.open(path.as_uri()):
+            if webbrowser.open(target.as_uri() if isinstance(target, Path) else target):
                 return
     except (ImportError, AttributeError, OSError, NotImplementedError):
         pass
-    print("无法自动打开，请手动打开上面的文件。")
+    print("无法自动打开，请手动使用上面的命令。")
 
 
 def main(argv=None):
@@ -1329,29 +1902,53 @@ def main(argv=None):
         return self_test()
     folder = args.data_dir
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    settings, cached = folder / "settings.json", folder / "cache.json"
-    report_file, retry_file = folder / "report.html", folder / "待复活.txt"
+    settings = folder / "settings.json"
     config = read_dict(settings)
     if args.forget:
         config.pop("urls", None)
         atomic_write(settings, json.dumps(config))
         print("已清除常用订阅。报告、待复活名单和缓存仍保留。")
         return 0
+    baseline = args.baseline
     saved = configure(args, config)
+    if args.panel:
+        return serve_panel(args, baseline if baseline and baseline != "off" else DEFAULT_BASE)
     print(f"EntryCheck {VERSION} · 请先关闭 Loon，检测期间不要切出 a-Shell。Ctrl+C 可结束检测并保存进度。")
+    report, interrupted = run_job(args, saved)
+    open_target(folder / "report.html", args)
+    return 130 if interrupted else (0 if report["rows"] else 1)
+
+
+def run_job(args, saved, entries=None, notify=None, cancel=None):
+    """命令行和面板共用输入、检测、报告和待复活名单。"""
+    folder = args.data_dir
+    settings, cached = folder / "settings.json", folder / "cache.json"
+    report_file, retry_file = folder / "report.html", folder / "待复活.txt"
     print(f"超时 {args.timeout:g} 秒 · 并发 {args.workers} · 抖动上限 {args.jitter:g} ms")
-    texts, info, warnings, urls = get_sources(args, saved)
+    texts, info, warnings, urls = get_sources(args, saved, entries, notify, cancel)
+    if notify:
+        if not texts and warnings:
+            raise ValueError("未取得订阅内容，已保留输入。请重试或改用节点原文。")
+        notify(stage="解析并去重")
     if args.remember:
         if not urls:
-            raise ValueError("--remember 需输入 HTTPS 订阅链接，未更改已保存的订阅。")
+            raise ValueError("保存常用订阅需要 HTTPS 链接，未更改已保存的订阅。")
         saved = urls
         print(f"已选择明文保存 {len(saved)} 条订阅，仅限个人设备使用。")
-    atomic_write(settings, json.dumps(dict(urls=saved, workers=args.workers, timeout=args.timeout)))
+    config = read_dict(settings)
+    config.update(urls=saved, workers=args.workers, timeout=args.timeout)
+    if args.panel:
+        config.update(jitter=args.jitter, baseline_enabled=bool(args.baseline))
+    atomic_write(settings, json.dumps(config))
     nodes, stats = collect(texts, args.pattern)
+    if notify:
+        notify(stage="准备检测", total=len(nodes), invalid=stats["invalid"])
     print(f'共 {len(nodes)} 个入口 · 去重 {stats["duplicated"]} · 过滤 {stats["filtered"]} · 解析失败 {stats["invalid"]}')
     now = time.time()
     cache = {k: v for k, v in read_dict(cached).items() if args.cache and valid_cache(v, now, args.cache)}
-    results, baseline, interrupted = run_checks(nodes, args, cache)
+    results, baseline, interrupted = run_checks(nodes, args, cache, notify, cancel)
+    if notify:
+        notify(stage="保存报告")
     report = make_report(nodes, results, stats, baseline, info, warnings, interrupted)
     if nodes and (not args.retry or not (stats["invalid"] or stats["filtered"])):
         atomic_write(retry_file, retry_text(nodes, results, args.retry))
@@ -1366,14 +1963,16 @@ def main(argv=None):
     if counts["fail"]:
         print("待复活名单", retry_file)
     print("检测结束，可以手动开回 Loon。报告含凭据，请勿转发。")
-    open_report(report_file, args)
-    return 130 if interrupted else (0 if nodes else 1)
+    return report, interrupted
 
 
 def self_test():
     """纯离线回归。只使用保留域名、文档地址和合成身份，不读取用户的设置。"""
     import unittest
+    from contextlib import redirect_stdout
+    from io import StringIO
     from types import SimpleNamespace
+    from unittest.mock import patch
 
     uid = "00000000-0000-4000-8000-000000000001"
     vless = f"vless://{uid}@edge.test:443?type=ws&security=tls&path=%2Fdemo#HK01"
@@ -1393,6 +1992,109 @@ def self_test():
         return measure(parse_node(vless), resolver, 1, 80, lambda _: True, stop, probe)
 
     class Offline(unittest.TestCase):
+        def new_panel(self):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            args = arguments(["--panel", "--data-dir", folder.name])
+            configure(args, {})
+            return Panel(args, DEFAULT_BASE)
+
+        def submit(self, panel, **changes):
+            values = dict(action="start", source="hy2://demo@one.test:443#香港", baseline=False,
+                          remember=False, cache=True, retry=False, workers=2, timeout=3.5, jitter=90)
+            with redirect_stdout(StringIO()):
+                state = panel.request(dict(values, **changes))
+                panel.thread.join(5)
+            self.assertFalse(panel.thread.is_alive())
+            return panel.request(dict(action="status", job=state["job"]))
+
+        def test_mixed_input(self):
+            blob = _b64("hy2://demo@one.test:443#HK\nhy2://demo@two.test:443#JP")
+            for width in (10, 20, 30, 40, 50, 60, 64, len(blob)):
+                rows = [blob[i:i+width] for i in range(0, len(blob), width)]
+                links, raw = split_input([vless, "https://feed.test/a", *rows, ss])
+                self.assertEqual(links, ["https://feed.test/a"])
+                nodes, stats = collect(raw, None)
+                self.assertEqual((len(nodes), stats["invalid"]), (4, 0))
+            _, raw = split_input([_b64(vless).rstrip("="), _b64(ss).rstrip("=")])
+            self.assertEqual(len(collect(raw, None)[0]), 2)
+
+        def test_panel_options(self):
+            panel = self.new_panel()
+            init = panel.request({"action": "init"})
+            self.assertEqual((init["workers"], init["jitter"], init["timeout"], init["baseline"]),
+                             (30, 150, 4, True))
+            for bad in [dict(timeout=0), dict(workers=2.5), dict(jitter=-1), dict(source=" ")]:
+                with self.assertRaises(ValueError):
+                    self.submit(panel, **bad)
+            self.assertIsNone(panel.thread)
+
+        def test_panel_saved(self):
+            panel = self.new_panel()
+            link = "https://feed.test/demo"
+            with patch(__name__ + ".fetch", return_value=("hy2://demo@a.test:443", {})):
+                s = self.submit(panel, source=link, remember=True)
+            self.assertEqual(s["phase"], "done")
+            self.assertEqual(panel.request({"action": "saved"})["urls"], [link])
+            self.assertNotIn(link, json.dumps(panel.request({"action": "init"})))
+            args = arguments(["--panel"])
+            configure(args, read_dict(panel.settings))
+            self.assertEqual((args.workers, args.jitter, args.timeout, args.baseline), (2, 90, 3.5, None))
+            panel.request({"action": "forget"})
+            self.assertEqual(panel.request({"action": "saved"})["urls"], [])
+
+        def test_panel_failed_fetch(self):
+            panel = self.new_panel()
+            self.submit(panel)
+            file = panel.args.data_dir / "report.html"
+            before = file.read_bytes()
+            with patch(__name__ + ".fetch", side_effect=URLError(TimeoutError())):
+                s = self.submit(panel, source="https://feed.test/demo")
+            self.assertEqual(s["phase"], "error")
+            self.assertIn("拉取失败", s["warnings"][0])
+            self.assertEqual(file.read_bytes(), before)
+
+        def test_panel_progress(self):
+            panel = self.new_panel()
+            with patch(__name__ + ".measure", return_value=_failed("超时")):
+                s = self.submit(panel, source=ss + "\n坏数据")
+            self.assertEqual((s["done"], s["total"], s["invalid"], s["reasons"]), (1, 1, 1, {"超时": 1}))
+            report = panel.request(dict(action="result", job=s["job"]))
+            self.assertEqual(report["reasons"], {"超时": 1, "解析失败": 1})
+            with self.assertRaises(ValueError):
+                panel.request(dict(action="result", job=s["job"]-1))
+
+        def test_panel_cancel(self):
+            panel = self.new_panel()
+            cancel = threading.Event()
+            cancel.set()
+            results, _, interrupted = run_checks([parse_node(ss)], panel.args, {}, cancel=cancel)
+            self.assertTrue(interrupted)
+            self.assertEqual(results, [None])
+            panel.update(phase="running")
+            with self.assertRaises(ValueError):
+                panel.request(dict(action="start"))
+            panel.request(dict(action="cancel", job=0))
+            self.assertTrue(panel.cancel.is_set())
+
+        def test_panel_report_offline(self):
+            panel = self.new_panel()
+            s = self.submit(panel)
+            self.assertEqual((s["phase"], s["skipped"], s["ok"]), ("done", 1, 0))
+            html = (panel.args.data_dir / "report.html").read_text(encoding="utf-8")
+            self.assertNotIn("connect-src", html)
+            self.assertNotIn('id="editor"', html)
+            self.assertIn("connect-src 'self'", panel_page())
+            self.assertNotIn("@@DATA@@", panel_page())
+
+        def test_panel_retry_empty(self):
+            panel = self.new_panel()
+            s = self.submit(panel, retry=True)
+            self.assertEqual(s["phase"], "error")
+            self.assertIn("待复活", s["message"])
+            panel.request(dict(action="close"))
+            self.assertTrue(panel.closed.is_set())
+
         def test_subscription(self):
             data = "\ufeff# 备注\n" + vless + "\n" + ss + "\n;ignore\n"
             encoded = _b64(data).rstrip("=")
